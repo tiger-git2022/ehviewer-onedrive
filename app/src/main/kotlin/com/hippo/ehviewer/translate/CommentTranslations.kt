@@ -1,6 +1,7 @@
 package com.hippo.ehviewer.translate
 
-import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.MutableState
+import androidx.compose.runtime.mutableStateOf
 import androidx.core.text.parseAsHtml
 import com.ehviewer.core.model.GalleryComment
 import com.ehviewer.core.util.logcat
@@ -10,6 +11,7 @@ import com.hippo.ehviewer.Settings
 import java.io.File
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.coroutines.resume
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -45,8 +47,20 @@ sealed interface CommentTranslation {
 object CommentTranslations {
     private const val TAG = "CommentTranslations"
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val states = mutableStateMapOf<String, CommentTranslation>()
+    private val states = ConcurrentHashMap<String, MutableState<CommentTranslation?>>()
     private val lock = Any()
+
+    private fun stateCell(key: String): MutableState<CommentTranslation?> = states.computeIfAbsent(key) { mutableStateOf(null) }
+
+    private fun getState(key: String): CommentTranslation? = states[key]?.value
+
+    private fun setState(key: String, value: CommentTranslation?) {
+        if (value != null) {
+            stateCell(key).value = value
+        } else {
+            states[key]?.value = null
+        }
+    }
 
     // A page of comments per request, but not too long for the model to answer in one go
     private const val MAX_ITEMS_PER_REQUEST = 15
@@ -67,7 +81,7 @@ object CommentTranslations {
         get() = TargetLanguage.of(Settings.commentTranslateTarget.value)
 
     /** The state of [comment] in the target language, null before it was looked at. Read in composition. */
-    fun stateOf(comment: GalleryComment): CommentTranslation? = states[key(comment.comment, target)]
+    fun stateOf(comment: GalleryComment): CommentTranslation? = stateCell(key(comment.comment, target)).value
 
     /** Translates the [comments] not translated yet (and the failed ones with [retry]), in the background. */
     fun request(comments: List<GalleryComment>, retry: Boolean = false) {
@@ -90,14 +104,14 @@ object CommentTranslations {
             val cache = cache()
             synchronized(cache) { cache.remove(key) }
             saveCache()
-            synchronized(lock) { states.remove(key) }
+            synchronized(lock) { setState(key, null) }
             translate(listOf(comment), config, target, retry = true)
         }
     }
 
     /** Failed comments are translated again on the next [request], after a change to the API settings. */
     fun forgetFailures() = synchronized(lock) {
-        states.entries.filter { it.value is CommentTranslation.Failed }.map { it.key }.forEach(states::remove)
+        states.values.forEach { if (it.value is CommentTranslation.Failed) it.value = null }
     }
 
     private suspend fun translate(comments: List<GalleryComment>, config: TranslateConfig, target: TargetLanguage, retry: Boolean) {
@@ -105,7 +119,7 @@ object CommentTranslations {
         val todo = synchronized(lock) {
             comments.mapNotNull { comment ->
                 val key = key(comment.comment, target)
-                when (states[key]) {
+                when (getState(key)) {
                     null -> Unit
                     is CommentTranslation.Failed -> if (!retry) return@mapNotNull null
                     else -> return@mapNotNull null
@@ -114,16 +128,16 @@ object CommentTranslations {
                 // was translated by an older version
                 val text = plainText(comment.comment)
                 if (CommentListing.isListing(text) || CommentSeries.isSeriesList(text) || CommentLinks.isLinksOnly(text)) {
-                    states[key] = CommentTranslation.NotNeeded(null)
+                    setState(key, CommentTranslation.NotNeeded(null))
                     return@mapNotNull null
                 }
                 // A kept reply that was no translation (from before the check) is asked for again
                 val cached = synchronized(cache) { cache[key] }?.takeIf { isTranslationInto(it.t, text, target) }
                 if (cached != null) {
-                    states[key] = CommentTranslation.Done(cached.l, cached.t)
+                    setState(key, CommentTranslation.Done(cached.l, cached.t))
                     null
                 } else {
-                    states[key] = CommentTranslation.Pending(null)
+                    setState(key, CommentTranslation.Pending(null))
                     key to comment
                 }
             }
@@ -143,17 +157,17 @@ object CommentTranslations {
                     if (needed) toSend += segIndex to seg.text
                 }
                 if (toSend.isNotEmpty()) {
-                    states[key] = CommentTranslation.Pending(detectedLanguage)
+                    setState(key, CommentTranslation.Pending(detectedLanguage))
                     ToTranslate(key, text, segments, toSend, detectedLanguage)
                 } else {
-                    states[key] = CommentTranslation.NotNeeded(detectedLanguage ?: target.primary)
+                    setState(key, CommentTranslation.NotNeeded(detectedLanguage ?: target.primary))
                     null
                 }
             }
             chunks(pending).forEach { chunk -> translateChunk(chunk, config, target, cache) }
         } finally {
             // Cancelled or crashed half way: translated again next time
-            synchronized(lock) { todo.forEach { (key, _) -> if (states[key] is CommentTranslation.Pending) states.remove(key) } }
+            synchronized(lock) { todo.forEach { (key, _) -> if (getState(key) is CommentTranslation.Pending) setState(key, null) } }
         }
     }
 
@@ -227,8 +241,8 @@ object CommentTranslations {
                     grouped.getOrPut(comment) { HashMap() }[partIndex] = text
                 }
                 grouped.forEach { (comment, byPart) ->
-                    if (states[comment.key] is CommentTranslation.Pending) {
-                        states[comment.key] = CommentTranslation.Pending(comment.language, comment.assemble(byPart))
+                    if (getState(comment.key) is CommentTranslation.Pending) {
+                        setState(comment.key, CommentTranslation.Pending(comment.language, comment.assemble(byPart)))
                     }
                 }
             }
@@ -237,7 +251,7 @@ object CommentTranslations {
         } catch (e: Throwable) {
             logcat(TAG) { "Comment translation failed: $e" }
             val message = e.message ?: e.toString()
-            chunk.forEach { states[it.key] = CommentTranslation.Failed(it.language, message) }
+            chunk.forEach { setState(it.key, CommentTranslation.Failed(it.language, message)) }
             return
         }
         val retryComments = ArrayList<ToTranslate>()
@@ -261,14 +275,14 @@ object CommentTranslations {
                 if (!isRetry) {
                     // Short/non-thinking passes occasionally echo short phrases (e.g. "wake up wake up wake up")
                     // unchanged; retry those items once with thinking enabled (if AUTO) and a stricter prompt.
-                    states[comment.key] = CommentTranslation.Pending(comment.language)
+                    setState(comment.key, CommentTranslation.Pending(comment.language))
                     retryComments += comment
                 } else {
-                    states[comment.key] = CommentTranslation.Failed(comment.language, error!!)
+                    setState(comment.key, CommentTranslation.Failed(comment.language, error!!))
                 }
             } else {
                 val assembled = comment.assemble(translatedParts)
-                states[comment.key] = CommentTranslation.Done(comment.language, assembled)
+                setState(comment.key, CommentTranslation.Done(comment.language, assembled))
                 synchronized(cache) { cache[comment.key] = CachedTranslation(comment.language, assembled) }
                 savedAny = true
             }
@@ -353,6 +367,6 @@ object CommentTranslations {
         val cache = cache()
         synchronized(cache) { cache.clear() }
         cacheFile.delete()
-        synchronized(lock) { states.clear() }
+        synchronized(lock) { states.values.forEach { it.value = null } }
     }
 }

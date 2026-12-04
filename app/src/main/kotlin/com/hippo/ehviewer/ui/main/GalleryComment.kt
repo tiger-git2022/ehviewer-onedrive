@@ -15,16 +15,17 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ProvideTextStyle
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.res.dimensionResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextOverflow
@@ -96,20 +97,51 @@ fun GalleryCommentCard(
         }
         val textColor = LocalContentColor.current.toArgb()
         val linkTextColor = MaterialTheme.colorScheme.primary.toArgb()
-        var redrawCount by remember { mutableIntStateOf(0) }
+        val density = LocalDensity.current
+        val windowWidthPx = LocalWindowInfo.current.containerSize.width
+        val maxImageWidthPx = with(density) {
+            (windowWidthPx - (margin * 4).roundToPx()).coerceAtLeast(120.dp.roundToPx())
+        }
+        val maxImageHeightPx = with(density) { COMMENT_IMAGE_MAX_HEIGHT.roundToPx() }
+        val layoutVersion = remember(comment.id) { mutableIntStateOf(0) }
+        val drawVersion = remember(comment.id) { mutableIntStateOf(0) }
+        val imageGetter = remember(comment.id, density.density) {
+            CoilImageGetter(
+                density = density.density,
+                maxWidthPx = maxImageWidthPx,
+                maxHeightPx = maxImageHeightPx,
+            ) { boundsChanged ->
+                if (boundsChanged) {
+                    layoutVersion.intValue++
+                } else {
+                    drawVersion.intValue++
+                }
+            }
+        }
+        imageGetter.updateLimits(maxImageWidthPx, maxImageHeightPx)
+        DisposableEffect(imageGetter) {
+            onDispose { imageGetter.dispose() }
+        }
         // Fork: the translation as the text of the comment, so the score and the edit time follow it as they do the original;
-        // streamed, the translation so far
+        // streamed, the translation so far. Images from the original HTML are kept so translated comments never hide them.
         val translated = when (translation) {
             is CommentTranslation.Done -> translation.text
             is CommentTranslation.Pending -> translation.partial?.takeIf { it.isNotBlank() }
             else -> null
         }
-        val shown = if (translated != null && !showOriginal) comment.copy(comment = translated.toCommentHtml()) else comment
-        val commentText = processComment(shown, CoilImageGetter { redrawCount++ })
-        // Fork: a new text view whenever the rendered text (including translations, anthology/favorite badges, or inline
-        // images) changes. Updating view.text in place inside LookaheadScope/LazyColumn leaves lookahead size stale,
-        // either leaving extra blank space when text shrinks or clipping/overlapping neighbors when text grows
-        key(commentText.toString(), redrawCount) {
+        val showingTranslated = translated != null && !showOriginal
+        val shown = if (showingTranslated) {
+            comment.copy(comment = mergeTranslatedCommentHtml(translated, comment.comment))
+        } else {
+            comment
+        }
+        imageGetter.beginParse()
+        val commentText = processComment(shown, imageGetter)
+        // Fork: a new text view whenever the rendered text (including translations or anthology/favorite badges) or
+        // inline image bounds change. Updating view.text in place inside LookaheadScope/LazyColumn leaves lookahead
+        // size stale (leaving blank space when text shrinks or clipping/overlapping neighbors when text grows).
+        // Pixel-only image loads bump drawVersion instead, invalidating the existing view without recreating it.
+        key(commentText.toString(), layoutVersion.intValue) {
             AndroidView(
                 factory = { context ->
                     LinkifyTextView(context) { targetUrl.value = it }.apply {
@@ -121,7 +153,9 @@ fun GalleryCommentCard(
                 },
                 modifier = Modifier.padding(start = margin, end = margin, bottom = 8.dp),
             ) { view ->
-                view.text = commentText
+                if (view.currentTextColor != textColor) view.setTextColor(textColor)
+                if (view.linkTextColors?.defaultColor != linkTextColor) view.setLinkTextColor(linkTextColor)
+                view.applyCommentText(commentText, layoutVersion.intValue, drawVersion.intValue)
             }
         }
         if (translation != null) {
@@ -147,8 +181,41 @@ fun GalleryComment.selectableSections(translation: CommentTranslation?, original
     }
 }
 
-/** Fork: plain text of a translation as the HTML of a comment. */
-private fun String.toCommentHtml() = TextUtils.htmlEncode(this).replace("\n", "<br>")
+private val COMMENT_IMAGE_MAX_HEIGHT = 360.dp
+
+private val COMMENT_IMAGE_HTML_REGEX = Regex(
+    """<a\b[^>]*>\s*(?:<img\b[^>]*>\s*)+</a>|<img\b[^>]*>""",
+    setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL),
+)
+
+/** Fork: plain text of a translation as the HTML of a comment, preserving any images (and image links) from the original. */
+internal fun mergeTranslatedCommentHtml(translatedText: String, originalHtml: String): String {
+    val base = translatedText.toCommentHtml()
+    val images = COMMENT_IMAGE_HTML_REGEX.findAll(originalHtml).map { it.value }.toList()
+    if (images.isEmpty()) return base
+    return buildString {
+        append(base)
+        if (base.isNotEmpty()) append("<br>")
+        images.forEachIndexed { index, html ->
+            if (index > 0) append(' ')
+            append(html)
+        }
+    }
+}
+
+private fun String.toCommentHtml(): String = buildString(length) {
+    for (ch in this@toCommentHtml) {
+        when (ch) {
+            '<' -> append("&lt;")
+            '>' -> append("&gt;")
+            '&' -> append("&amp;")
+            '\'' -> append("&#39;")
+            '"' -> append("&quot;")
+            '\n' -> append("<br>")
+            else -> append(ch)
+        }
+    }
+}
 
 /**
  * Fork: below a translated comment, where it was translated from and a link to the original ("译自 韩语 · 显示原文"),

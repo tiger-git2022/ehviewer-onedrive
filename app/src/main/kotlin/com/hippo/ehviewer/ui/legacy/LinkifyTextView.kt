@@ -17,7 +17,9 @@ package com.hippo.ehviewer.ui.legacy
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.graphics.drawable.Drawable
 import android.text.Spanned
+import android.text.style.DynamicDrawableSpan
 import android.text.style.URLSpan
 import android.view.MotionEvent
 import androidx.appcompat.widget.AppCompatTextView
@@ -28,6 +30,83 @@ class LinkifyTextView(
     context: Context,
     private val onUrlClick: (String) -> Unit,
 ) : AppCompatTextView(context) {
+    private var lastCommentText: CharSequence? = null
+    private var lastLayoutVersion = -1
+    private var lastDrawVersion = -1
+    private val attachedDrawables = ArrayList<CommentImageDrawable>()
+
+    private val drawableCallback = object : Drawable.Callback {
+        override fun invalidateDrawable(who: Drawable) {
+            invalidate()
+        }
+
+        override fun scheduleDrawable(who: Drawable, what: Runnable, `when`: Long) {
+            handler?.postAtTime(what, `when`) ?: post(what)
+        }
+
+        override fun unscheduleDrawable(who: Drawable, what: Runnable) {
+            removeCallbacks(what)
+        }
+    }
+
+    fun applyCommentText(commentText: CharSequence, layoutVersion: Int, drawVersion: Int) {
+        val textChanged = lastCommentText !== commentText
+        val layoutChanged = lastLayoutVersion != layoutVersion
+        val drawChanged = lastDrawVersion != drawVersion
+        if (textChanged || layoutChanged) {
+            lastCommentText = commentText
+            lastLayoutVersion = layoutVersion
+            lastDrawVersion = drawVersion
+            text = commentText
+            attachImageDrawables(commentText)
+            if (layoutChanged) {
+                requestLayout()
+            }
+            invalidate()
+        } else if (drawChanged) {
+            lastDrawVersion = drawVersion
+            attachImageDrawables(commentText)
+            invalidate()
+        }
+    }
+
+    private fun attachImageDrawables(source: CharSequence) {
+        detachImageDrawables()
+        val spanned = source as? Spanned ?: return
+        val spans = spanned.getSpans<DynamicDrawableSpan>(0, spanned.length)
+        for (span in spans) {
+            val drawable = span.drawable as? CommentImageDrawable ?: continue
+            drawable.callback = drawableCallback
+            if (isAttachedToWindow) {
+                drawable.startAnimationIfNeeded()
+            }
+            attachedDrawables.add(drawable)
+        }
+    }
+
+    private fun detachImageDrawables() {
+        for (drawable in attachedDrawables) {
+            if (drawable.callback === drawableCallback) {
+                drawable.callback = null
+                drawable.stopAnimation()
+            }
+        }
+        attachedDrawables.clear()
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        for (drawable in attachedDrawables) {
+            drawable.callback = drawableCallback
+            drawable.startAnimationIfNeeded()
+        }
+    }
+
+    override fun onDetachedFromWindow() {
+        detachImageDrawables()
+        super.onDetachedFromWindow()
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     override fun onTouchEvent(event: MotionEvent): Boolean {
         // Let the parent or grandparent of TextView to handles click aciton.
