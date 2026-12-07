@@ -199,10 +199,11 @@ fun searchAccept(lub: ListUrlBuilder, favoritedFilter: () -> FavoritedFilter): s
         val filtered = with(EhFilter) { filterTitle(info) || filterUploader(info) || filterTag(info) || filterTagNamespace(info) }
         if (filtered) return@accept false
         if (info.favoriteSlot == GalleryInfo.NOT_FAVORITED) {
-            cloudSlotOf(info.gid)?.let { slot ->
-                info.favoriteSlot = slot
-                info.favoriteName = Settings.favCat.getOrNull(slot)
-            } ?: if (EhDB.containLocalFavorites(info.gid)) {
+            val cloudSlot = cloudSlotOf(info.gid)
+            if (cloudSlot != null) {
+                info.favoriteSlot = cloudSlot
+                info.favoriteName = Settings.favCat.getOrNull(cloudSlot)
+            } else if (EhDB.containLocalFavorites(info.gid)) {
                 info.favoriteSlot = GalleryInfo.LOCAL_FAVORITED
             }
         }
