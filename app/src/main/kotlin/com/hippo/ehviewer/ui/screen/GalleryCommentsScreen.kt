@@ -581,7 +581,7 @@ fun AnimatedVisibilityScope.GalleryCommentsScreen(gid: Long, navigator: Destinat
                                     }
                                 }
                             } else {
-                                if (!jumpToReaderByPage(it, galleryDetail)) if (!navWithUrl(it)) openBrowser(it)
+                                if (!jumpToReaderByPage(it, galleryDetail, anthologyMarks.contents)) if (!navWithUrl(it)) openBrowser(it)
                             }
                         },
                         processComment = { c, ig -> anthologyMarks.decorate(processComment(c, ig), item, original = c.comment == item.comment) },

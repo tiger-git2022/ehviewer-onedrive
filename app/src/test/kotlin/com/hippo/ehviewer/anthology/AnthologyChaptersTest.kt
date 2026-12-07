@@ -106,4 +106,24 @@ class AnthologyChaptersTest {
         val shards = GidShards.split(gids, emptyList())
         assertEquals(0, GidShards.rangeOf(shards.map { it.minGid }.toLongArray(), gid))
     }
+
+    @Test
+    fun entryIndexForPageMatchesExactStartAndRanges() {
+        val entries = listOf(
+            TocEntry("Cover", 1, 2, emptyList(), null, 0, 10),
+            TocEntry("628", 628, 640, emptyList(), "Color", 11, 25),
+            TocEntry("003", 3, 39, emptyList(), "First", 26, 40),
+            TocEntry("040", 40, 627, emptyList(), "Second", 41, 55),
+        )
+        assertEquals(0, AnthologyChapters.entryIndexForPage(entries, 1))
+        assertEquals(0, AnthologyChapters.entryIndexForPage(entries, 2))
+        assertEquals(2, AnthologyChapters.entryIndexForPage(entries, 3))
+        assertEquals(2, AnthologyChapters.entryIndexForPage(entries, 20))
+        assertEquals(3, AnthologyChapters.entryIndexForPage(entries, 40))
+        assertEquals(3, AnthologyChapters.entryIndexForPage(entries, 150))
+        assertEquals(1, AnthologyChapters.entryIndexForPage(entries, 628))
+        assertEquals(1, AnthologyChapters.entryIndexForPage(entries, 635))
+        assertEquals(-1, AnthologyChapters.entryIndexForPage(entries, 0))
+        assertEquals(-1, AnthologyChapters.entryIndexForPage(entries, 641))
+    }
 }

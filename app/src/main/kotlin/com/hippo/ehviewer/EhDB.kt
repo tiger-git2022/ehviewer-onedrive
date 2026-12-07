@@ -199,9 +199,13 @@ object EhDB {
     }
 
     suspend fun removeLocalFavorites(galleryInfoList: Collection<GalleryInfo>) {
-        galleryInfoList.forEach {
-            removeLocalFavorites(it)
+        if (galleryInfoList.isEmpty()) return
+        galleryInfoList.forEach { galleryInfo ->
+            db.localFavoritesDao().deleteByKey(galleryInfo.gid)
+            deleteGalleryInfo(galleryInfo.asEntity())
         }
+        ToDownload.onFavoritesRemoved(galleryInfoList.map { it.gid })
+        OneDriveSync.notifyChanged(SyncCategory.FAVORITES)
     }
 
     suspend fun containLocalFavorites(gid: Long): Boolean {
@@ -216,9 +220,12 @@ object EhDB {
     }
 
     suspend fun putLocalFavorites(galleryInfoList: Collection<GalleryInfo>) {
-        galleryInfoList.forEach {
-            putLocalFavorites(it)
+        if (galleryInfoList.isEmpty()) return
+        galleryInfoList.forEach { galleryInfo ->
+            putGalleryInfo(galleryInfo.asEntity())
+            db.localFavoritesDao().upsert(LocalFavoriteInfo(galleryInfo.gid))
         }
+        OneDriveSync.notifyChanged(SyncCategory.FAVORITES)
     }
 
     private suspend fun importLocalFavorites(localFavorites: List<LocalFavoriteInfo>) {
