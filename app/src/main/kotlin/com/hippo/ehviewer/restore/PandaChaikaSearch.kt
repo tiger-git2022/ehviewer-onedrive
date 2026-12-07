@@ -8,6 +8,7 @@ import com.hippo.ehviewer.chapters.ChapterTitles
 import com.hippo.ehviewer.client.EhFilter
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.data.ListUrlBuilder
+import com.hippo.ehviewer.sync.FavoritesIndexSync
 import com.hippo.ehviewer.ui.main.EXCLUDE_CHINESE_LANGUAGE_FILTER
 import com.hippo.ehviewer.ui.main.isChinese
 import com.hippo.ehviewer.ui.main.languageSearchTag
@@ -181,6 +182,14 @@ fun searchAccept(lub: ListUrlBuilder, favoritedFilter: () -> FavoritedFilter): s
     val pageFrom = if (normal) lub.pageFrom else -1
     val pageTo = if (normal) lub.pageTo else -1
     val excludeChinese = lub.language == EXCLUDE_CHINESE_LANGUAGE_FILTER
+    var cloudSlots: Map<Long, Int>? = null
+    suspend fun cloudSlotOf(gid: Long): Int? {
+        if (gid <= 0 || !Settings.hasSignedIn.value) return null
+        val map = cloudSlots ?: FavoritesIndexSync.cloudFavorites().galleries
+            .associate { it.gid to it.slot }
+            .also { cloudSlots = it }
+        return map[gid]?.takeIf { it in Settings.favCat.indices }
+    }
     return accept@{ info ->
         if (category > 0 && (info.category and category) == 0) return@accept false
         if (minRating > 0 && info.rating < minRating) return@accept false
@@ -189,7 +198,14 @@ fun searchAccept(lub: ListUrlBuilder, favoritedFilter: () -> FavoritedFilter): s
         if (excludeChinese && info.isChinese()) return@accept false
         val filtered = with(EhFilter) { filterTitle(info) || filterUploader(info) || filterTag(info) || filterTagNamespace(info) }
         if (filtered) return@accept false
-        if (EhDB.containLocalFavorites(info.gid)) info.favoriteSlot = GalleryInfo.LOCAL_FAVORITED
+        if (info.favoriteSlot == GalleryInfo.NOT_FAVORITED) {
+            cloudSlotOf(info.gid)?.let { slot ->
+                info.favoriteSlot = slot
+                info.favoriteName = Settings.favCat.getOrNull(slot)
+            } ?: if (EhDB.containLocalFavorites(info.gid)) {
+                info.favoriteSlot = GalleryInfo.LOCAL_FAVORITED
+            }
+        }
         when (favoritedFilter()) {
             FavoritedFilter.ALL -> true
             FavoritedFilter.UNFAVORITED_ONLY -> info.favoriteSlot == GalleryInfo.NOT_FAVORITED
