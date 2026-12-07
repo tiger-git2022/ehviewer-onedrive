@@ -95,6 +95,10 @@ class WnacgSearchTest {
         assertEquals(true, WnacgQuery.languageMatches(null, "JA"))
         assertEquals(true, WnacgQuery.languageMatches("ZH", null))
         assertEquals(false, WnacgQuery.languageMatches("ZH", "JA"))
+        assertEquals(true, WnacgQuery.languageMatches("-ZH", "JA"))
+        assertEquals(true, WnacgQuery.languageMatches("-ZH", "EN"))
+        assertEquals(false, WnacgQuery.languageMatches("-ZH", "ZH"))
+        assertEquals(false, WnacgQuery.languageMatches("-ZH", null))
         assertEquals(true, WnacgQuery.languageMatches("EN", "EN"))
         assertEquals(false, WnacgQuery.languageMatches("EN", null))
     }

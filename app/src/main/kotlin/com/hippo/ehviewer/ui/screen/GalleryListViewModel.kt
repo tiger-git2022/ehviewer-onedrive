@@ -42,16 +42,22 @@ class GalleryListViewModel(lub: ListUrlBuilder, fromGallery: Boolean, savedState
     // Fork: a list opened from a gallery has its own filters, see Settings.linkedLanguageFilter
     private val languagePref = if (fromGallery) Settings.linkedLanguageFilter else Settings.languageFilter
     private val hideFavoritedPref = if (fromGallery) Settings.linkedHideFavorited else Settings.hideFavoritedInLists
+    private val onlyFavoritedPref = if (fromGallery) Settings.linkedOnlyFavorited else Settings.onlyFavoritedInLists
+
+    private fun currentFavoritedFilter() = FavoritedFilter.of(
+        hideFavorited = hideFavoritedPref.value,
+        onlyFavorited = onlyFavoritedPref.value,
+    )
 
     val urlBuilder by savedStateHandle.saved(MutableStateSerializer()) {
-        // Fork: the language filter ("汉") of when the list opened
+        // Fork: the language filter ("汉" / crossed "汉") of when the list opened
         mutableStateOf(lub.withLanguageFilter(languagePref.value))
     }
 
-    // Fork: whether the pages loaded last hid the favorited galleries; the screen reloads when the setting differs, also
+    // Fork: the favorite filter used by the pages loaded last; the screen reloads when the setting differs, also
     // when it changed on another list while this one was in the back stack
     @Volatile
-    var hideFavoritedApplied: Boolean? = null
+    var favoritedFilterApplied: FavoritedFilter? = null
         private set
 
     // Fork: the searches on PandaChika and 紳士漫畫 of the pages loaded, see BackupMerger
@@ -88,14 +94,14 @@ class GalleryListViewModel(lub: ListUrlBuilder, fromGallery: Boolean, savedState
                     }
                     runSuspendCatching {
                         var result = EhEngine.getGalleryList(url)
-                        // Fork: hide the favorited galleries; a page of favorites only goes on to the page after it
+                        // Fork: filter by favorite status; an empty filtered page goes on to the page after it
                         // (before it when prepending), as an empty page ended the list
-                        val hide = hideFavoritedPref.value
-                        hideFavoritedApplied = hide
-                        if (hide) {
+                        val filter = currentFavoritedFilter()
+                        favoritedFilterApplied = filter
+                        if (filter != FavoritedFilter.ALL) {
                             val forward = params !is LoadParams.Prepend
                             var skipped = 0
-                            var shown = result.withoutFavorited()
+                            var shown = result.filterByFavorite(filter)
                             while (shown.galleryInfoList.isEmpty() && skipped < MAX_SKIPPED_FAVORITED_PAGES) {
                                 val other = if (forward) key + 1 else key - 1
                                 if (other < 1 || other > TOPLIST_PAGES) break
@@ -107,7 +113,7 @@ class GalleryListViewModel(lub: ListUrlBuilder, fromGallery: Boolean, savedState
                                     }
                                 }
                                 result = EhEngine.getGalleryList(otherUrl)
-                                shown = result.withoutFavorited()
+                                shown = result.filterByFavorite(filter)
                                 skipped++
                             }
                             result = shown
@@ -124,10 +130,10 @@ class GalleryListViewModel(lub: ListUrlBuilder, fromGallery: Boolean, savedState
                     if (params is LoadParams.Refresh) {
                         wnacgBlocked.value = false
                         // 紳士漫畫 first: PandaChika leaves out the works it has (mostly Chinese translations)
-                        val wnacg = wnacgMerger(urlBuilder, { hideFavoritedPref.value }) { wnacgBlocked.value = true }
+                        val wnacg = wnacgMerger(urlBuilder, ::currentFavoritedFilter) { wnacgBlocked.value = true }
                         backups = listOfNotNull(
                             wnacg?.let { SearchSite.Wnacg to it },
-                            PandaChaikaMerger.of(urlBuilder, { hideFavoritedPref.value }) { wnacg?.fetchedTitles().orEmpty() }
+                            PandaChaikaMerger.of(urlBuilder, ::currentFavoritedFilter) { wnacg?.fetchedTitles().orEmpty() }
                                 ?.let { SearchSite.PandaChaika to it },
                         )
                     }
@@ -152,11 +158,14 @@ class GalleryListViewModel(lub: ListUrlBuilder, fromGallery: Boolean, savedState
                         withContext(progress ?: EmptyCoroutineContext) {
                             // Fork: without a hit on E-Hentai, PandaChika or 紳士漫畫 may have some
                             var noHits: NoHitsFoundException? = null
+                            // Fork: filter by favorite status; empty filtered pages advance forward/backward
+                            val filter = currentFavoritedFilter()
+                            favoritedFilterApplied = filter
                             // Fork: the pages of E-Hentai fetched for this load, see SearchProgress
                             var ehPages = 0
                             suspend fun reportEhPage() = searchingOn(SearchSite.EHentai) {
                                 ehPages++
-                                reportSearchStatus(SiteStatus.Fetching(ehPages, skippingFavorited = ehPages > 1))
+                                reportSearchStatus(SiteStatus.Fetching(ehPages, skippingFavorited = ehPages > 1 && filter == FavoritedFilter.UNFAVORITED_ONLY))
                             }
                             suspend fun fetchAsked() = try {
                                 reportEhPage()
@@ -166,12 +175,8 @@ class GalleryListViewModel(lub: ListUrlBuilder, fromGallery: Boolean, savedState
                                 noHits = e
                                 GalleryListResult(null, null, mutableListOf())
                             }
-                            // Fork: hide the favorited galleries; a page of favorites only goes on to the page after it
-                            // (before it when prepending), as an empty page ended the list. Forward, days of favorites
-                            // only pause the list, see FavoritedGap
-                            val hide = hideFavoritedPref.value
-                            hideFavoritedApplied = hide
-                            var result = if (hide && params !is LoadParams.Prepend) {
+                            var result = if (filter == FavoritedFilter.UNFAVORITED_ONLY && params !is LoadParams.Prepend) {
+                                // Forward when hiding favorited: days of favorites only pause the list, see FavoritedGap
                                 gap.load(params.key) { cursor ->
                                     if (cursor == null) {
                                         fetchAsked()
@@ -193,19 +198,25 @@ class GalleryListViewModel(lub: ListUrlBuilder, fromGallery: Boolean, savedState
                             } else {
                                 fetchAsked()
                             }
-                            if (hide && params is LoadParams.Prepend) {
+                            if (filter == FavoritedFilter.FAVORITED_ONLY || (filter == FavoritedFilter.UNFAVORITED_ONLY && params is LoadParams.Prepend)) {
+                                val forward = params !is LoadParams.Prepend
                                 var skipped = 0
-                                var shown = result.withoutFavorited()
+                                var shown = result.filterByFavorite(filter)
                                 while (shown.galleryInfoList.isEmpty() && skipped < MAX_SKIPPED_FAVORITED_PAGES) {
-                                    val key = result.prev ?: break
+                                    val key = (if (forward) result.next else result.prev) ?: break
                                     val nextUrl = mutex.withLock {
                                         with(urlBuilder) {
-                                            setIndex(key, isNext = false)
+                                            setIndex(key, isNext = forward)
                                             build()
                                         }
                                     }
-                                    result = EhEngine.getGalleryList(nextUrl)
-                                    shown = result.withoutFavorited()
+                                    result = try {
+                                        reportEhPage()
+                                        EhEngine.getGalleryList(nextUrl)
+                                    } catch (_: NoHitsFoundException) {
+                                        GalleryListResult(null, null, mutableListOf())
+                                    }
+                                    shown = result.filterByFavorite(filter)
                                     skipped++
                                 }
                                 result = shown

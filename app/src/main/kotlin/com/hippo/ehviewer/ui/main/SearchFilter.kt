@@ -99,27 +99,38 @@ fun SearchFilter(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
     ) {
         val any = stringResource(id = R.string.any)
+        val excludeChinese = stringResource(id = R.string.exclude_chinese)
         val languageStr = stringResource(id = R.string.key_language)
-        val languages = remember {
+        val excludeChineseIndex = S_LANG_TAGS.size + 1
+        val languages = remember(any, excludeChinese) {
             val translatable = EhTagDatabase.initialized && EhTagDatabase.translatable
-            List(S_LANG_TAGS.size + 1) { i ->
-                if (i == 0) {
-                    any
-                } else {
-                    val tag = S_LANG_TAGS[i - 1].substringAfter(':')
-                    if (translatable) {
-                        EhTagDatabase.getTranslation("l", tag) ?: tag
-                    } else {
-                        tag
+            List(S_LANG_TAGS.size + 2) { i ->
+                when (i) {
+                    0 -> any
+                    excludeChineseIndex -> excludeChinese
+                    else -> {
+                        val tag = S_LANG_TAGS[i - 1].substringAfter(':')
+                        if (translatable) {
+                            EhTagDatabase.getTranslation("l", tag) ?: tag
+                        } else {
+                            tag
+                        }
                     }
                 }
             }
         }
+        val selectedLanguageIndex = when {
+            language == EXCLUDE_CHINESE_LANGUAGE_FILTER -> excludeChineseIndex
+            language in S_LANG_TAGS.indices -> language + 1
+            else -> 0
+        }
         DropdownFilterChip(
             label = languageStr,
             menuItems = languages,
-            selectedItemIndex = language + 1,
-            onSelectedItemIndexChange = { onLanguageChange(it - 1) },
+            selectedItemIndex = selectedLanguageIndex,
+            onSelectedItemIndexChange = { idx ->
+                onLanguageChange(if (idx == excludeChineseIndex) EXCLUDE_CHINESE_LANGUAGE_FILTER else idx - 1)
+            },
         )
         val minRatingItems = stringArrayResource(id = com.hippo.ehviewer.R.array.search_min_rating)
         val minRatingStr = stringResource(id = R.string.search_sr)

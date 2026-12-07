@@ -79,8 +79,9 @@ object Settings : DataStorePreferences(null) {
     // Fork: a gallery opened that is in no favorites goes to the local favorites, see ui/AutoLocalFavorite.kt
     val autoLocalFavorite = boolPref("auto_local_favorite", true)
 
-    // Fork: gallery lists leave out the galleries in the cloud or local favorites, see GalleryListViewModel
+    // Fork: gallery lists leave out or keep only galleries in the cloud or local favorites, see GalleryListViewModel
     val hideFavoritedInLists = boolPref("hide_favorited_in_lists", false)
+    val onlyFavoritedInLists = boolPref("only_favorited_in_lists", false)
 
     // Fork: a search also looks on PandaChika for galleries E-Hentai removed, see restore/PandaChaikaSearch.kt
     val pandaChaikaInSearch = boolPref("pandachaika_in_search", true)
@@ -131,10 +132,20 @@ object Settings : DataStorePreferences(null) {
         }
     }
 
-    // Fork: the filters ("汉", hiding the favorited) of the lists opened from a gallery (a tag, the uploader, the same
-    // title…), apart from the ones of the home lists and off unless changed there, see GalleryListScreen
+    // Fork: the filters ("汉", hiding/showing only the favorited) of the lists opened from a gallery (a tag, the uploader,
+    // the same title…), apart from the ones of the home lists and off unless changed there, see GalleryListScreen
     val linkedLanguageFilter = intPref("linked_language_filter", -1)
     val linkedHideFavorited = boolPref("linked_hide_favorited", false)
+    val linkedOnlyFavorited = boolPref("linked_only_favorited", false)
+
+    fun setFavoritedFilter(fromGallery: Boolean, hideFavorited: Boolean, onlyFavorited: Boolean) {
+        val hidePref = if (fromGallery) linkedHideFavorited else hideFavoritedInLists
+        val onlyPref = if (fromGallery) linkedOnlyFavorited else onlyFavoritedInLists
+        edit { pref ->
+            pref[hidePref] = hideFavorited
+            pref[onlyPref] = onlyFavorited
+        }
+    }
     val launchPage = intPref("launch_page_2", 0)
     val listMode = intPref("list_mode_2", 0)
     val listThumbSize = intPref("list_tile_size", 40)

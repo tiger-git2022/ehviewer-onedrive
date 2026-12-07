@@ -80,4 +80,22 @@ class FavoritedGapTest {
         val last = gap.load(first.next, search.fetch(first.next))
         assertTrue(last.galleryInfoList.isEmpty())
     }
+
+    @Test
+    fun favoritedFilterAndLanguageSearchTag() {
+        val fav = BaseGalleryInfo(gid = 1, token = "a", favoriteSlot = 0)
+        val localFav = BaseGalleryInfo(gid = 2, token = "b", favoriteSlot = -1)
+        val unfav = BaseGalleryInfo(gid = 3, token = "c", favoriteSlot = -2)
+        val page = GalleryListResult(null, null, mutableListOf(fav, localFav, unfav))
+        assertEquals(listOf(1L, 2L, 3L), page.filterByFavorite(FavoritedFilter.ALL).galleryInfoList.map { it.gid })
+        assertEquals(listOf(3L), page.filterByFavorite(FavoritedFilter.UNFAVORITED_ONLY).galleryInfoList.map { it.gid })
+        assertEquals(listOf(1L, 2L), page.filterByFavorite(FavoritedFilter.FAVORITED_ONLY).galleryInfoList.map { it.gid })
+        assertEquals(FavoritedFilter.ALL, FavoritedFilter.of(hideFavorited = false, onlyFavorited = false))
+        assertEquals(FavoritedFilter.UNFAVORITED_ONLY, FavoritedFilter.of(hideFavorited = true, onlyFavorited = false))
+        assertEquals(FavoritedFilter.FAVORITED_ONLY, FavoritedFilter.of(hideFavorited = false, onlyFavorited = true))
+        assertEquals(FavoritedFilter.FAVORITED_ONLY, FavoritedFilter.of(hideFavorited = true, onlyFavorited = true))
+        assertEquals("language:chinese", com.hippo.ehviewer.ui.main.languageSearchTag(com.hippo.ehviewer.ui.main.CHINESE_LANGUAGE_FILTER))
+        assertEquals("-language:chinese", com.hippo.ehviewer.ui.main.languageSearchTag(com.hippo.ehviewer.ui.main.EXCLUDE_CHINESE_LANGUAGE_FILTER))
+        assertEquals(null, com.hippo.ehviewer.ui.main.languageSearchTag(-1))
+    }
 }
