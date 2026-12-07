@@ -40,6 +40,8 @@ class AnthologyTocTest {
         // The names where they are in the text, to make them links
         val name = first.names[1]
         assertEquals("松沢夢丹", namesFirst.substring(name.start, name.end))
+        assertEquals("Cover", namesFirst.substring(entries[0].labelStart, entries[0].labelEnd))
+        assertEquals("005", namesFirst.substring(first.labelStart, first.labelEnd))
         assertTrue(first.names[0].latin)
         assertFalse(first.names[1].latin)
         assertEquals("妻低", entries[4].title)

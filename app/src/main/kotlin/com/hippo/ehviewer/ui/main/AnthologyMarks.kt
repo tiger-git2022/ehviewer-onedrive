@@ -27,12 +27,14 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
+import androidx.core.text.getSpans
 import arrow.core.left
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.model.BaseGalleryInfo
 import com.ehviewer.core.model.GalleryComment
 import com.ehviewer.core.model.GalleryDetail
 import com.ehviewer.core.model.TagNamespace
+import com.hippo.ehviewer.anthology.AnthologyChapters
 import com.hippo.ehviewer.anthology.AnthologyContents
 import com.hippo.ehviewer.anthology.AnthologyMatchState
 import com.hippo.ehviewer.anthology.AnthologyMatches
@@ -186,7 +188,12 @@ fun AnthologyMarks.decorate(text: CharSequence, comment: GalleryComment, origina
     val builder = SpannableStringBuilder(text)
     val insertions = ArrayList<Pair<Int, List<Mark>>>()
     val tocSpans = ArrayList<IntRange>()
-    val validContents = isContents && entries.all { e -> e.lineEnd <= text.length && e.names.all { text.substring(it.start, it.end) == it.text } }
+    val validContents = isContents && entries.all { e ->
+        e.lineEnd <= text.length &&
+            e.labelStart in 0..e.labelEnd &&
+            e.labelEnd <= text.length &&
+            e.names.all { text.substring(it.start, it.end) == it.text }
+    }
     // The contents as parsed must still be the text shown: the names where they were
     if (validContents) {
         entries.forEachIndexed { i, entry ->
@@ -197,9 +204,12 @@ fun AnthologyMarks.decorate(text: CharSequence, comment: GalleryComment, origina
                     val label = folderLabelOf(favs)?.let { "♥ $it" } ?: favoritedText
                     add(Mark(label, favorite, "${ANTHOLOGY_LINK}favorite/$i"))
                 }
-                if (i in mindControl) add(Mark(mindText, mind))
+                if (i in mindControl) add(Mark(mindText, mind, "${ANTHOLOGY_LINK}chapter/$i"))
             }
             if (marks.isNotEmpty()) insertions += entry.lineEnd to marks
+            if (entry.labelStart < entry.labelEnd && builder.getSpans<URLSpan>(entry.labelStart, entry.labelEnd).isEmpty()) {
+                builder.setSpan(URLSpan("${ANTHOLOGY_LINK}chapter/$i"), entry.labelStart, entry.labelEnd, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
             entry.names.forEachIndexed { n, name -> builder.setSpan(URLSpan("${ANTHOLOGY_LINK}author/$i/$n"), name.start, name.end, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE) }
         }
     }
@@ -216,7 +226,7 @@ fun AnthologyMarks.decorate(text: CharSequence, comment: GalleryComment, origina
         val summary = buildList {
             add(Mark(countText, grey))
             if (favoritedCount > 0) add(Mark(favoritedCountText, favorite))
-            if (mindControl.isNotEmpty()) add(Mark(mindCountText, mind))
+            if (mindControl.isNotEmpty()) add(Mark(mindCountText, mind, "${ANTHOLOGY_LINK}mindcontrol"))
             findingText?.let { add(Mark(it, grey)) }
         }
         builder.insert(0, "\n")
@@ -231,14 +241,22 @@ fun AnthologyMarks.decorate(text: CharSequence, comment: GalleryComment, origina
             val at = if (contents != null) entriesAt(range) else emptyList()
             if (at.isNotEmpty()) {
                 hint.append(" → ")
-                val linkStart = hint.length
-                hint.append(at.joinToString("、") { i -> entries[i].describe() })
-                hint.setSpan(URLSpan("${ANTHOLOGY_LINK}entry/${at.first()}"), linkStart, hint.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                at.forEachIndexed { entryIdx, i ->
+                    if (entryIdx > 0) hint.append("、")
+                    val linkStart = hint.length
+                    hint.append(entries[i].describe())
+                    hint.setSpan(URLSpan("${ANTHOLOGY_LINK}chapter/$i"), linkStart, hint.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+                }
             }
             hint.append("  ")
             val readStart = hint.length
             hint.append(readText)
-            hint.setSpan(URLSpan("${ANTHOLOGY_LINK}read/${range.first}"), readStart, hint.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            val readUrl = if (at.size == 1) {
+                "${ANTHOLOGY_LINK}chapter/${at.first()}"
+            } else {
+                "${ANTHOLOGY_LINK}read/${range.first}/${range.last}"
+            }
+            hint.setSpan(URLSpan(readUrl), readStart, hint.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             val pad = (10 * density).roundToInt()
             hint.setSpan(BlockSpan(mind.background, 10 * density), start, hint.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             hint.setSpan(LeadingMarginSpan.Standard(pad), start, hint.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -332,8 +350,9 @@ private class BlockSpan(@ColorInt private val color: Int, private val radius: Fl
 }
 
 /**
- * Fork: a tap on a link of the marks ([ANTHOLOGY_LINK]): the menu of an artist, the favorite of an entry, the contents
- * list at an entry ([showContents]), the reader at a page. False for any other link.
+ * Fork: a tap on a link of the marks ([ANTHOLOGY_LINK]): the menu of an artist, the favorite of an entry, a split
+ * chapter detail (from a TOC page label or a mind-control mark/hint), or the reader at a page when no TOC covers it.
+ * False for any other link.
  */
 context(_: DialogState, _: DestinationsNavigator)
 suspend fun AnthologyMarks.handleAnthologyLink(
@@ -346,12 +365,70 @@ suspend fun AnthologyMarks.handleAnthologyLink(
     if (!url.startsWith(ANTHOLOGY_LINK)) return false
     val parts = url.removePrefix(ANTHOLOGY_LINK).split('/')
     val entry = parts.getOrNull(1)?.toIntOrNull()?.let { entries.getOrNull(it) }
+    val activeContents = contents ?: AnthologyMatches.contentsOf(detail.gid, detail.pages, detail.comments.comments)
     when (parts.firstOrNull()) {
         "author" -> if (entry != null) authorMenu(entry, parts.getOrNull(2)?.toIntOrNull() ?: 0, context, onMihonMissing)
         "favorite" -> entry?.let { favoritesOf(it).firstOrNull() }?.let { openFavorite(it) }
-        "entry" -> showContents()
-        "read" -> parts.getOrNull(1)?.toIntOrNull()?.let { navToReader(detail.galleryInfo, (it - 1).coerceIn(0, (detail.pages - 1).coerceAtLeast(0))) }
+        "chapter" -> {
+            val index = parts.getOrNull(1)?.toIntOrNull()
+            if (activeContents != null && index != null && !openChapter(detail, activeContents, index)) {
+                activeContents.entries.getOrNull(index)?.let { e ->
+                    navToReader(detail.galleryInfo, (e.first - 1).coerceIn(0, (detail.pages - 1).coerceAtLeast(0)))
+                }
+            }
+        }
+        "entry" -> {
+            val index = parts.getOrNull(1)?.toIntOrNull()
+            if (activeContents == null || index == null || !openChapter(detail, activeContents, index)) {
+                showContents()
+            }
+        }
+        "mindcontrol" -> {
+            val targets = mindControl.sorted().filter { activeContents != null && it in activeContents.entries.indices }
+            if (activeContents != null && targets.isNotEmpty()) {
+                val chosen = if (targets.size == 1) {
+                    targets.first()
+                } else {
+                    val picked = awaitSelectItem(
+                        targets.map { activeContents.entries[it].describe() },
+                        context.getString(R.string.anthology_mark_mind_control).left(),
+                    )
+                    targets[picked]
+                }
+                openChapter(detail, activeContents, chosen)
+            }
+        }
+        "read" -> {
+            val first = parts.getOrNull(1)?.toIntOrNull() ?: return true
+            val last = parts.getOrNull(2)?.toIntOrNull()?.coerceAtLeast(first) ?: first
+            val matched = activeContents?.entries?.indices?.filter { i ->
+                val e = activeContents.entries[i]
+                e.first <= last && e.last >= first
+            }.orEmpty()
+            val opened = when {
+                activeContents == null || matched.isEmpty() -> false
+                matched.size == 1 -> openChapter(detail, activeContents, matched.first())
+                else -> {
+                    val picked = awaitSelectItem(
+                        matched.map { activeContents.entries[it].describe() },
+                        context.getString(R.string.anthology_mark_mind_control).left(),
+                    )
+                    openChapter(detail, activeContents, matched[picked])
+                }
+            }
+            if (!opened) {
+                navToReader(detail.galleryInfo, (first - 1).coerceIn(0, (detail.pages - 1).coerceAtLeast(0)))
+            }
+        }
     }
+    return true
+}
+
+context(_: DestinationsNavigator)
+private fun openChapter(detail: GalleryDetail, contents: AnthologyContents, index: Int): Boolean {
+    val item = AnthologyChapters.chapterAt(detail, contents, index) ?: return false
+    AnthologyChapters.markChecked(item.slice.gid)
+    navigate(item.info.asDst())
     return true
 }
 

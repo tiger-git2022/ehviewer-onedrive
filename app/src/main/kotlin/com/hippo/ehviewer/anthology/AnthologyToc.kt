@@ -28,6 +28,8 @@ data class TocEntry(
     val lineStart: Int,
     val lineEnd: Int,
     val galleryLink: Pair<Long, String>? = null,
+    val labelStart: Int = lineStart,
+    val labelEnd: Int = lineStart,
 ) {
     val pages get() = first..last
 
@@ -77,6 +79,8 @@ object AnthologyToc {
         val number: Int?,
         val start: Int,
         val end: Int,
+        val labelStart: Int,
+        val labelEnd: Int,
         val rest: String,
         val restStart: Int,
         /** Title/names on the line directly below trailing leader dots, if any. */
@@ -147,8 +151,11 @@ object AnthologyToc {
                 i++
                 continue
             }
-            val label = match.groupValues[1].ifEmpty { match.groupValues[2] }
+            val labelGroup = match.groups[1] ?: match.groups[2]!!
+            val label = labelGroup.value
             val number = match.groupValues[2].toIntOrNull()
+            val labelStart = raw.start
+            val labelEnd = raw.start + labelGroup.range.last + 1
             val restText = restGroup.value
             val restStart = raw.start + restGroup.range.first
             // Check if the line ends with leader dots and the next non-blank line directly below is its title
@@ -164,6 +171,8 @@ object AnthologyToc {
                     number = number,
                     start = raw.start,
                     end = nextRaw!!.end,
+                    labelStart = labelStart,
+                    labelEnd = labelEnd,
                     rest = restText,
                     restStart = restStart,
                     continuation = nextRaw.trimmed,
@@ -171,7 +180,7 @@ object AnthologyToc {
                 )
                 i += 2
             } else {
-                lines += Line(label, number, raw.start, raw.end, restText, restStart)
+                lines += Line(label, number, raw.start, raw.end, labelStart, labelEnd, restText, restStart)
                 i++
             }
         }
@@ -210,7 +219,7 @@ object AnthologyToc {
             val (names, title) = split(line, side)
             val galleryLink = galleryLinks.firstOrNull { it.start < line.end && it.end > line.start && it.gid != gid }
                 ?.let { it.gid to it.token }
-            TocEntry(line.label, first, last, names, title, line.start, line.end, galleryLink)
+            TocEntry(line.label, first, last, names, title, line.start, line.end, galleryLink, line.labelStart, line.labelEnd)
         }
         if (entries.count { it.names.isNotEmpty() || it.title != null || it.galleryLink != null } < MIN_ENTRIES) return null
         return entries

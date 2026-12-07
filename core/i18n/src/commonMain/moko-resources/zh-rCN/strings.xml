@@ -1072,6 +1072,15 @@
     <string name="anthology_chapters_matched_favorite">♥ 已有同作（%s）</string>
     <string name="anthology_chapters_reset_checked">重置检阅记录</string>
     <string name="anthology_chapters_mark_all_checked">全部标为已检阅</string>
+    <string name="anthology_chapters_favorite_all_local">本地收藏全部单章</string>
+    <string name="anthology_chapters_favorite_all_chip">一键本地收藏全部</string>
+    <string name="anthology_chapters_favorite_remaining_chip">本地收藏剩余 %d 章</string>
+    <string name="anthology_chapters_favorite_all_short">全部收藏</string>
+    <string name="anthology_chapters_all_favorited_short">已全收藏</string>
+    <string name="anthology_chapters_favorited_all_added">已将 %d 篇单章加入本地收藏</string>
+    <string name="anthology_chapters_favorited_all_already">全部单章已在本地收藏中</string>
+    <string name="anthology_chapters_favorite_all_undo">撤销</string>
+    <string name="anthology_chapters_favorite_all_undone">已撤销 %d 篇单章的本地收藏</string>
     <string name="anthology_chapters_open_parent">打开原合集</string>
     <string name="anthology_chapters_empty">评论区未识别到目录</string>
     <string name="anthology_chapters_filtered_empty">没有符合筛选条件的单章</string>

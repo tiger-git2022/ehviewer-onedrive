@@ -1090,6 +1090,15 @@
     <string name="anthology_chapters_matched_favorite">♥ Favorited (%s)</string>
     <string name="anthology_chapters_reset_checked">Reset checked marks</string>
     <string name="anthology_chapters_mark_all_checked">Mark all checked</string>
+    <string name="anthology_chapters_favorite_all_local">Favorite all chapters locally</string>
+    <string name="anthology_chapters_favorite_all_chip">Favorite all locally</string>
+    <string name="anthology_chapters_favorite_remaining_chip">Favorite %d remaining</string>
+    <string name="anthology_chapters_favorite_all_short">Favorite all</string>
+    <string name="anthology_chapters_all_favorited_short">All favorited</string>
+    <string name="anthology_chapters_favorited_all_added">Added %d chapters to local favorites</string>
+    <string name="anthology_chapters_favorited_all_already">All chapters are already in local favorites</string>
+    <string name="anthology_chapters_favorite_all_undo">Undo</string>
+    <string name="anthology_chapters_favorite_all_undone">Removed %d chapters from local favorites</string>
     <string name="anthology_chapters_open_parent">Open anthology</string>
     <string name="anthology_chapters_empty">No contents list found in comments</string>
     <string name="anthology_chapters_filtered_empty">No matching chapters</string>

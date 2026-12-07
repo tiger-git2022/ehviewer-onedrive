@@ -21,11 +21,13 @@ import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.data.fillInfo
 import com.hippo.ehviewer.ui.screen.detailCache
+import com.hippo.ehviewer.util.FavouriteStatusRouter
 import com.hippo.ehviewer.wnacg.isWnacg
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -36,6 +38,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import moe.tarsin.coroutines.runSuspendCatching
@@ -234,6 +237,48 @@ object AnthologyChapters {
             .filter { it.namespace == TagNamespace.Language }
             .flatMap { group -> group.tags.map { "${TagNamespace.Language.value}:${it.text}" } }
 
+    private fun rememberParent(parent: GalleryDetail) {
+        if (parentDetails.size >= 8 && !parentDetails.containsKey(parent.gid)) parentDetails.clear()
+        parentDetails[parent.gid] = parent
+        parentTitles[parent.gid] = EhUtils.getSuitableTitle(parent)
+    }
+
+    private fun buildItem(
+        parent: GalleryDetail,
+        index: Int,
+        entry: TocEntry,
+        langTags: List<String>,
+        localFavorites: Set<Long> = emptySet(),
+        toDownload: Set<Long> = emptySet(),
+    ): AnthologyChapterItem? {
+        val gid = encodeGid(parent.gid, entry.first, entry.last) ?: return null
+        val slice = ChapterSlice(gid, parent.gid, entry.first, entry.last)
+        val (defaultTitle, jpnTitle) = formatTitles(entry)
+        val artistTags = resolveArtistTags(entry).map { (ns, tag) -> "${ns.value}:$tag" }
+        val simpleTags = (artistTags + langTags).distinct()
+        val isLocalFav = gid in localFavorites
+        val favName = if (isLocalFav) FavoriteFolders.localFolderName(gid, toDownload) else null
+        val info = BaseGalleryInfo(
+            gid = gid,
+            token = parent.token,
+            title = defaultTitle,
+            titleJpn = jpnTitle,
+            thumbKey = thumbKeyOf(parent.gid, parent.token, entry.first),
+            category = parent.category,
+            posted = parent.posted,
+            uploader = uploaderLabel(index, entry),
+            rating = parent.rating,
+            simpleTags = simpleTags.ifEmpty { null },
+            pages = slice.pageCount,
+            simpleLanguage = parent.simpleLanguage,
+            favoriteSlot = if (isLocalFav) GalleryInfo.LOCAL_FAVORITED else GalleryInfo.NOT_FAVORITED,
+            favoriteName = favName,
+        ).apply {
+            if (simpleLanguage == null) generateSLang()
+        }
+        return AnthologyChapterItem(index, entry, slice, info)
+    }
+
     /** Builds the list of virtual chapter items for [parent] and its parsed [contents]. */
     fun buildItems(
         parent: GalleryDetail,
@@ -241,37 +286,74 @@ object AnthologyChapters {
         localFavorites: Set<Long> = emptySet(),
         toDownload: Set<Long> = emptySet(),
     ): List<AnthologyChapterItem> {
-        if (parentDetails.size >= 8 && !parentDetails.containsKey(parent.gid)) parentDetails.clear()
-        parentDetails[parent.gid] = parent
-        parentTitles[parent.gid] = EhUtils.getSuitableTitle(parent)
+        rememberParent(parent)
         val langTags = languageTagsOf(parent)
         return contents.entries.mapIndexedNotNull { index, entry ->
-            val gid = encodeGid(parent.gid, entry.first, entry.last) ?: return@mapIndexedNotNull null
-            val slice = ChapterSlice(gid, parent.gid, entry.first, entry.last)
-            val (defaultTitle, jpnTitle) = formatTitles(entry)
-            val artistTags = resolveArtistTags(entry).map { (ns, tag) -> "${ns.value}:$tag" }
-            val simpleTags = (artistTags + langTags).distinct()
-            val isLocalFav = gid in localFavorites
-            val favName = if (isLocalFav) FavoriteFolders.localFolderName(gid, toDownload) else null
-            val info = BaseGalleryInfo(
-                gid = gid,
-                token = parent.token,
-                title = defaultTitle,
-                titleJpn = jpnTitle,
-                thumbKey = thumbKeyOf(parent.gid, parent.token, entry.first),
-                category = parent.category,
-                posted = parent.posted,
-                uploader = uploaderLabel(index, entry),
-                rating = parent.rating,
-                simpleTags = simpleTags.ifEmpty { null },
-                pages = slice.pageCount,
-                simpleLanguage = parent.simpleLanguage,
-                favoriteSlot = if (isLocalFav) GalleryInfo.LOCAL_FAVORITED else GalleryInfo.NOT_FAVORITED,
-                favoriteName = favName,
-            ).apply {
-                if (simpleLanguage == null) generateSLang()
+            buildItem(parent, index, entry, langTags, localFavorites, toDownload)
+        }
+    }
+
+    /** Builds the virtual chapter item at TOC [index] for [parent], or null if out of bounds. */
+    fun chapterAt(parent: GalleryDetail, contents: AnthologyContents, index: Int): AnthologyChapterItem? {
+        val entry = contents.entries.getOrNull(index) ?: return null
+        rememberParent(parent)
+        return buildItem(parent, index, entry, languageTagsOf(parent))
+    }
+
+    /** Finds the TOC entry index covering 1-based [page], preferring an exact start-page match. */
+    fun entryIndexForPage(entries: List<TocEntry>, page: Int): Int {
+        val exact = entries.indexOfFirst { it.first == page }
+        if (exact >= 0) return exact
+        return entries.indexOfFirst { page in it.first..it.last }
+    }
+
+    /** Builds the virtual chapter item covering 1-based [page] in [contents], or null if none matches. */
+    fun chapterForPage(parent: GalleryDetail, contents: AnthologyContents, page: Int): AnthologyChapterItem? {
+        val index = entryIndexForPage(contents.entries, page)
+        return if (index >= 0) chapterAt(parent, contents, index) else null
+    }
+
+    /**
+     * Adds every virtual chapter of [contents] that is not yet in local favorites to local favorites in one batch.
+     * Returns the newly added chapters (so callers can report the count or offer an undo action).
+     */
+    suspend fun favoriteAllLocally(parent: GalleryDetail, contents: AnthologyContents): List<BaseGalleryInfo> {
+        val items = buildItems(parent, contents)
+        val toAdd = items.map { it.info }.filter { !EhDB.containLocalFavorites(it.gid) }
+        if (toAdd.isEmpty()) return emptyList()
+        withContext(NonCancellable) {
+            toAdd.forEach { info ->
+                info.favoriteSlot = GalleryInfo.LOCAL_FAVORITED
+                info.favoriteName = FavoriteFolders.localFolderName(info.gid)
             }
-            AnthologyChapterItem(index, entry, slice, info)
+            EhDB.putLocalFavorites(toAdd)
+            toAdd.forEach { info ->
+                detailCache[info.gid]?.apply {
+                    favoriteSlot = info.favoriteSlot
+                    favoriteName = info.favoriteName
+                }
+                FavouriteStatusRouter.globalFlow.emit(info)
+            }
+        }
+        return toAdd
+    }
+
+    /** Removes [infos] from local favorites in one batch (used to undo [favoriteAllLocally]). */
+    suspend fun removeLocalFavorites(infos: Collection<BaseGalleryInfo>) {
+        if (infos.isEmpty()) return
+        withContext(NonCancellable) {
+            infos.forEach { info ->
+                info.favoriteSlot = GalleryInfo.NOT_FAVORITED
+                info.favoriteName = null
+            }
+            EhDB.removeLocalFavorites(infos)
+            infos.forEach { info ->
+                detailCache[info.gid]?.apply {
+                    favoriteSlot = GalleryInfo.NOT_FAVORITED
+                    favoriteName = null
+                }
+                FavouriteStatusRouter.globalFlow.emit(info)
+            }
         }
     }
 

@@ -22,8 +22,13 @@ import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.net.toUri
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.model.GalleryDetail
+import com.hippo.ehviewer.anthology.AnthologyChapters
+import com.hippo.ehviewer.anthology.AnthologyContents
+import com.hippo.ehviewer.anthology.AnthologyMatches
 import com.hippo.ehviewer.client.parser.GalleryPageUrlParser
+import com.hippo.ehviewer.ui.screen.asDst
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
+import moe.tarsin.navigate
 
 private val intent = CustomTabsIntent.Builder().apply { setShowTitle(true) }.build()
 
@@ -38,10 +43,18 @@ fun openBrowser(url: String) {
 }
 
 context(_: DestinationsNavigator)
-fun jumpToReaderByPage(url: String, detail: GalleryDetail): Boolean {
-    GalleryPageUrlParser.parse(url)?.let {
-        if (it.gid == detail.gid) {
-            navToReader(detail.galleryInfo, it.page)
+fun jumpToReaderByPage(url: String, detail: GalleryDetail, contents: AnthologyContents? = null): Boolean {
+    GalleryPageUrlParser.parse(url)?.let { parsed ->
+        if (parsed.gid == detail.gid) {
+            // Fork: on an anthology with a comment TOC, jump into the split single chapter detail instead of the raw page
+            val toc = contents ?: AnthologyMatches.contentsOf(detail.gid, detail.pages, detail.comments.comments)
+            val chapter = toc?.let { AnthologyChapters.chapterForPage(detail, it, parsed.page + 1) }
+            if (chapter != null) {
+                AnthologyChapters.markChecked(chapter.slice.gid)
+                navigate(chapter.info.asDst())
+            } else {
+                navToReader(detail.galleryInfo, parsed.page)
+            }
             return true
         }
     }

@@ -29,6 +29,8 @@ import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.FolderZip
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material3.Button
@@ -36,7 +38,9 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -46,6 +50,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableStateSetOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
@@ -551,7 +556,7 @@ fun BelowHeader(galleryDetail: GalleryDetail, voteTag: VoteTag) {
                                 } else if (it.startsWith("#c")) {
                                     navigateToCommentScreen()
                                 } else {
-                                    if (!jumpToReaderByPage(it, galleryDetail)) if (!navWithUrl(it)) openBrowser(it)
+                                    if (!jumpToReaderByPage(it, galleryDetail, anthologyMarks.contents)) if (!navWithUrl(it)) openBrowser(it)
                                 }
                             },
                             maxLines = 5,
@@ -640,17 +645,74 @@ fun BelowHeader(galleryDetail: GalleryDetail, voteTag: VoteTag) {
                 currentContents.entries.mapNotNull { AnthologyChapters.encodeGid(galleryDetail.gid, it.first, it.last) }
             }
             val checkedCount = remember(entryGids, checkedSet) { entryGids.count { it in checkedSet } }
+            var chapterFavRevision by remember { mutableIntStateOf(0) }
+            LaunchedEffect(Unit) {
+                FavouriteStatusRouter.globalFlow.collect { chapterFavRevision++ }
+            }
+            val localFavCount by produceState(0, entryGids, chapterFavRevision) {
+                value = withIOContext { entryGids.count { EhDB.containLocalFavorites(it) } }
+            }
+            val allChaptersFavorited = entryGids.isNotEmpty() && localFavCount >= entryGids.size
+            var favoritingAll by remember { mutableStateOf(false) }
+            val alreadyFavoritedMsg = stringResource(R.string.anthology_chapters_favorited_all_already)
+            val undoLabel = stringResource(R.string.anthology_chapters_favorite_all_undo)
             val buttonLabel = if (checkedCount > 0) {
                 stringResource(R.string.anthology_split_chapters_progress, checkedCount, entryGids.size)
             } else {
                 stringResource(R.string.anthology_split_chapters, entryGids.size)
             }
-            FilledTonalButton(
-                onClick = { navigate(AnthologyChaptersScreenDestination(galleryDetail.gid, galleryDetail.token)) },
-                shapes = ButtonDefaults.shapes(),
+            Row(
                 modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
             ) {
-                Text(text = buttonLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                FilledTonalButton(
+                    onClick = { navigate(AnthologyChaptersScreenDestination(galleryDetail.gid, galleryDetail.token)) },
+                    shapes = ButtonDefaults.shapes(),
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text(text = buttonLabel, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                }
+                FilledTonalButton(
+                    onClick = {
+                        if (favoritingAll) return@FilledTonalButton
+                        favoritingAll = true
+                        launchIO {
+                            val added = try {
+                                AnthologyChapters.favoriteAllLocally(galleryDetail, currentContents)
+                            } finally {
+                                favoritingAll = false
+                            }
+                            if (added.isEmpty()) {
+                                snackbar(alreadyFavoritedMsg)
+                            } else {
+                                val msg = ctx.getString(R.string.anthology_chapters_favorited_all_added, added.size)
+                                val res = snackbar(msg, actionLabel = undoLabel, duration = SnackbarDuration.Long)
+                                if (res == SnackbarResult.ActionPerformed) {
+                                    AnthologyChapters.removeLocalFavorites(added)
+                                    snackbar(ctx.getString(R.string.anthology_chapters_favorite_all_undone, added.size))
+                                }
+                            }
+                        }
+                    },
+                    enabled = !favoritingAll && entryGids.isNotEmpty(),
+                    shapes = ButtonDefaults.shapes(),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 0.dp),
+                ) {
+                    Icon(
+                        imageVector = if (allChaptersFavorited) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(
+                            if (allChaptersFavorited) R.string.anthology_chapters_all_favorited_short else R.string.anthology_chapters_favorite_all_short,
+                        ),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
             Spacer(modifier = Modifier.size(keylineMargin))
         }

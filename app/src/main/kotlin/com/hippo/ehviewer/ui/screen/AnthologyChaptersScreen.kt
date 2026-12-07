@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -28,6 +29,7 @@ import androidx.compose.foundation.text.input.rememberTextFieldState
 import androidx.compose.foundation.text.input.setTextAndPlaceCursorAtEnd
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.VisibilityOff
@@ -39,6 +41,8 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.SnackbarDuration
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -72,6 +76,7 @@ import com.ehviewer.core.model.GalleryInfo.Companion.NOT_FAVORITED
 import com.ehviewer.core.ui.component.FastScrollLazyVerticalGrid
 import com.ehviewer.core.ui.component.FastScrollLazyVerticalStaggeredGrid
 import com.ehviewer.core.util.launch
+import com.ehviewer.core.util.launchIO
 import com.ehviewer.core.util.withIOContext
 import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
@@ -104,6 +109,7 @@ import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import kotlin.math.roundToInt
 import moe.tarsin.coroutines.runSuspendCatching
 import moe.tarsin.navigate
+import moe.tarsin.snackbar
 
 private val MatchedBlue = Color(0xFF4A86E8)
 
@@ -270,6 +276,34 @@ fun AnimatedVisibilityScope.AnthologyChaptersScreen(
         navigate(item.info.asDst())
     }
 
+    var favoritingAll by remember { mutableStateOf(false) }
+    val alreadyFavoritedMsg = stringResource(R.string.anthology_chapters_favorited_all_already)
+    val undoLabel = stringResource(R.string.anthology_chapters_favorite_all_undo)
+
+    fun favoriteAllChapters() {
+        val detail = parentDetail ?: return
+        val toc = contents ?: return
+        if (favoritingAll) return
+        favoritingAll = true
+        launchIO {
+            val added = try {
+                AnthologyChapters.favoriteAllLocally(detail, toc)
+            } finally {
+                favoritingAll = false
+            }
+            if (added.isEmpty()) {
+                snackbar(alreadyFavoritedMsg)
+            } else {
+                val msg = context.getString(R.string.anthology_chapters_favorited_all_added, added.size)
+                val res = snackbar(msg, actionLabel = undoLabel, duration = SnackbarDuration.Long)
+                if (res == SnackbarResult.ActionPerformed) {
+                    AnthologyChapters.removeLocalFavorites(added)
+                    snackbar(context.getString(R.string.anthology_chapters_favorite_all_undone, added.size))
+                }
+            }
+        }
+    }
+
     fun jumpToChapter(target: AnthologyChapterItem) {
         val idxInShown = shownItems.indexOfFirst { it.slice.gid == target.slice.gid }
         if (idxInShown >= 0) {
@@ -321,6 +355,15 @@ fun AnimatedVisibilityScope.AnthologyChaptersScreen(
             DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                 if (allItems.isNotEmpty()) {
                     DropdownMenuItem(
+                        text = { Text(stringResource(R.string.anthology_chapters_favorite_all_local)) },
+                        leadingIcon = { Icon(Icons.Default.Favorite, contentDescription = null) },
+                        enabled = !favoritingAll,
+                        onClick = {
+                            menuExpanded = false
+                            favoriteAllChapters()
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text(stringResource(R.string.anthology_chapters_mark_all_checked)) },
                         leadingIcon = { Icon(Icons.Default.DoneAll, contentDescription = null) },
                         onClick = {
@@ -363,6 +406,9 @@ fun AnimatedVisibilityScope.AnthologyChaptersScreen(
         val cardHeight by collectListThumbSizeAsState()
         val showPages by Settings.showGalleryPages.collectAsState()
         val showProgress by Settings.showReadingProgress.collectAsState()
+        val localFavoritedCount = remember(allItems, localFavoritedSet) {
+            allItems.count { it.slice.gid in localFavoritedSet }
+        }
 
         when {
             loading -> Box(modifier = Modifier.fillMaxSize().padding(paddingValues), contentAlignment = Alignment.Center) {
@@ -393,8 +439,11 @@ fun AnimatedVisibilityScope.AnthologyChaptersScreen(
                             totalCount = allItems.size,
                             checkedCount = checkedCount,
                             favoritedCount = favoritedCount,
+                            localFavoritedCount = localFavoritedCount,
+                            favoritingAll = favoritingAll,
                             nextUnchecked = if (checkedCount > 0) nextUnchecked else null,
                             onResume = { nextUnchecked?.let(::jumpToChapter) },
+                            onFavoriteAll = ::favoriteAllChapters,
                         )
                     }
                     if (shownItems.isEmpty()) {
@@ -445,8 +494,11 @@ fun AnimatedVisibilityScope.AnthologyChaptersScreen(
                             totalCount = allItems.size,
                             checkedCount = checkedCount,
                             favoritedCount = favoritedCount,
+                            localFavoritedCount = localFavoritedCount,
+                            favoritingAll = favoritingAll,
                             nextUnchecked = if (checkedCount > 0) nextUnchecked else null,
                             onResume = { nextUnchecked?.let(::jumpToChapter) },
+                            onFavoriteAll = ::favoriteAllChapters,
                         )
                     }
                     itemsIndexed(shownItems, key = { _, item -> item.slice.gid }) { idx, item ->
@@ -485,38 +537,74 @@ private fun ChaptersSummaryHeader(
     totalCount: Int,
     checkedCount: Int,
     favoritedCount: Int,
+    localFavoritedCount: Int,
+    favoritingAll: Boolean,
     nextUnchecked: AnthologyChapterItem?,
     onResume: () -> Unit,
+    onFavoriteAll: () -> Unit,
 ) {
+    val remainingLocal = (totalCount - localFavoritedCount).coerceAtLeast(0)
     Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 4.dp, vertical = 2.dp)) {
         Text(
             text = stringResource(R.string.anthology_chapters_summary, totalCount, checkedCount, favoritedCount),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (nextUnchecked != null) {
-            val label = nextUnchecked.entry.names.firstOrNull { !it.latin }?.text
-                ?: nextUnchecked.entry.names.firstOrNull()?.text
-                ?: nextUnchecked.entry.title
-                ?: "P.${nextUnchecked.slice.first}"
+        if (nextUnchecked != null || remainingLocal > 0) {
             Spacer(Modifier.height(4.dp))
-            AssistChip(
-                onClick = onResume,
-                leadingIcon = {
-                    Icon(
-                        imageVector = Icons.Default.PlayArrow,
-                        contentDescription = null,
-                        modifier = Modifier.size(AssistChipDefaults.IconSize),
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                if (remainingLocal > 0) {
+                    val favAllLabel = if (localFavoritedCount == 0) {
+                        stringResource(R.string.anthology_chapters_favorite_all_chip)
+                    } else {
+                        stringResource(R.string.anthology_chapters_favorite_remaining_chip, remainingLocal)
+                    }
+                    AssistChip(
+                        onClick = onFavoriteAll,
+                        enabled = !favoritingAll,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Favorite,
+                                contentDescription = null,
+                                modifier = Modifier.size(AssistChipDefaults.IconSize),
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = favAllLabel,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                     )
-                },
-                label = {
-                    Text(
-                        text = stringResource(R.string.anthology_chapters_resume, nextUnchecked.index + 1, label),
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                }
+                if (nextUnchecked != null) {
+                    val label = nextUnchecked.entry.names.firstOrNull { !it.latin }?.text
+                        ?: nextUnchecked.entry.names.firstOrNull()?.text
+                        ?: nextUnchecked.entry.title
+                        ?: "P.${nextUnchecked.slice.first}"
+                    AssistChip(
+                        onClick = onResume,
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.PlayArrow,
+                                contentDescription = null,
+                                modifier = Modifier.size(AssistChipDefaults.IconSize),
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = stringResource(R.string.anthology_chapters_resume, nextUnchecked.index + 1, label),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        },
                     )
-                },
-            )
+                }
+            }
         }
     }
 }
