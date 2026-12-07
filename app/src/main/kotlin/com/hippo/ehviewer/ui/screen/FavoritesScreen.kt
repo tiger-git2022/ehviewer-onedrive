@@ -77,6 +77,7 @@ import com.hippo.ehviewer.ui.Screen
 import com.hippo.ehviewer.ui.awaitSelectDate
 import com.hippo.ehviewer.ui.main.CHINESE_LANGUAGE_FILTER
 import com.hippo.ehviewer.ui.main.ChineseOnlyButton
+import com.hippo.ehviewer.ui.main.EXCLUDE_CHINESE_LANGUAGE_FILTER
 import com.hippo.ehviewer.ui.main.GalleryInfoGridItem
 import com.hippo.ehviewer.ui.main.GalleryInfoListItem
 import com.hippo.ehviewer.ui.main.GalleryList
@@ -135,13 +136,17 @@ fun AnimatedVisibilityScope.FavouritesScreen(navigator: DestinationsNavigator, v
         data.refresh()
     }
 
-    // Fork: "汉" (the language filter shared with the gallery list) filters the favorites, which reload when the ones
-    // shown used the other setting: toggled here, or on the gallery list meanwhile. The state reads the setting once
-    // stored, as the pager does
+    // Fork: "汉" / crossed "汉" (the language filter shared with the gallery list) filters the favorites, which reload
+    // when the ones shown used another setting: toggled here, or on the gallery list meanwhile.
     val languageFilter by Settings.languageFilter.collectAsState()
     LaunchedEffect(languageFilter) {
-        val applied = viewModel.chineseOnlyApplied
-        if (applied != null && applied != (languageFilter == CHINESE_LANGUAGE_FILTER)) refresh()
+        val applied = viewModel.languageFilterApplied
+        val mode = when (languageFilter) {
+            CHINESE_LANGUAGE_FILTER -> CHINESE_LANGUAGE_FILTER
+            EXCLUDE_CHINESE_LANGUAGE_FILTER -> EXCLUDE_CHINESE_LANGUAGE_FILTER
+            else -> -1
+        }
+        if (applied != null && applied != mode) refresh()
     }
 
     // Fork: 「待下载」 shown reloads when it changed, here, on another page or by a sync, see ToDownload
@@ -224,11 +229,10 @@ fun AnimatedVisibilityScope.FavouritesScreen(navigator: DestinationsNavigator, v
         trailingIcon = {
             // Fork: OneDrive sync state; a sync from here reloads the local favorites it merged
             OneDriveSyncIcon(onSynced = { if (urlBuilder.isLocal) refresh() })
-            // Fork: "汉" as on the gallery list, in place of the collections button (a swipe from the right edge away)
-            // and the avatar (the image limits are in Settings → EH); it reloads once the setting is stored (see above)
+            // Fork: "汉" / crossed "汉" as on the gallery list; it reloads once the setting is stored (see above)
             ChineseOnlyButton(
-                checked = languageFilter == CHINESE_LANGUAGE_FILTER,
-                onCheckedChange = { on -> Settings.languageFilter.value = if (on) CHINESE_LANGUAGE_FILTER else -1 },
+                language = languageFilter,
+                onLanguageChange = { Settings.languageFilter.value = it },
             )
         },
     ) { contentPadding ->

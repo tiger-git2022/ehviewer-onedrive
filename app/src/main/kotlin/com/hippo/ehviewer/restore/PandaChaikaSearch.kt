@@ -8,6 +8,11 @@ import com.hippo.ehviewer.chapters.ChapterTitles
 import com.hippo.ehviewer.client.EhFilter
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.data.ListUrlBuilder
+import com.hippo.ehviewer.sync.FavoritesIndexSync
+import com.hippo.ehviewer.ui.main.EXCLUDE_CHINESE_LANGUAGE_FILTER
+import com.hippo.ehviewer.ui.main.isChinese
+import com.hippo.ehviewer.ui.main.languageSearchTag
+import com.hippo.ehviewer.ui.screen.FavoritedFilter
 import com.hippo.ehviewer.wnacg.isWnacg
 
 // Fork: a search of E-Hentai also looks on PandaChika, which keeps galleries E-Hentai removed: E-Hentai never lists
@@ -87,10 +92,14 @@ data class PandaChaikaQuery(val title: String?, val tags: List<String>, val uplo
         /** The search of [lub], null when PandaChika cannot do it (the front page, the popular, an image...). */
         fun of(lub: ListUrlBuilder): PandaChaikaQuery? {
             val keyword = lub.keyword?.trim()?.ifEmpty { null }
-            val language = lub.language.takeIf { it in GalleryInfo.S_LANG_TAGS.indices }?.let { GalleryInfo.S_LANG_TAGS[it] }
+            val language = languageSearchTag(lub.language)
             if (keyword == null) {
-                // Only a language: the galleries in it
-                return if (lub.mode == ListUrlBuilder.MODE_NORMAL && language != null) PandaChaikaQuery(null, listOf(language), null) else null
+                // Only a positive language tag: the galleries in it (a lone negated tag would match almost everything)
+                return if (lub.mode == ListUrlBuilder.MODE_NORMAL && language != null && !language.startsWith("-")) {
+                    PandaChaikaQuery(null, listOf(language), null)
+                } else {
+                    null
+                }
             }
             val query = when (lub.mode) {
                 ListUrlBuilder.MODE_NORMAL -> fromKeyword(keyword)
@@ -102,7 +111,7 @@ data class PandaChaikaQuery(val title: String?, val tags: List<String>, val uplo
                 ListUrlBuilder.MODE_UPLOADER -> PandaChaikaQuery(null, emptyList(), keyword)
                 else -> null
             } ?: return null
-            val hasLanguage = query.tags.any { it.startsWith("language:") }
+            val hasLanguage = query.tags.any { it.startsWith("language:") || it.startsWith("-language:") }
             return if (language != null && !hasLanguage && "l:" !in keyword && "language:" !in keyword) {
                 query.copy(tags = query.tags + language)
             } else {
@@ -140,10 +149,14 @@ class PandaChaikaMerger(
         const val MAX_PAGES = 10
 
         /** For the search of [lub] when on in the settings, with its categories, rating, pages and the filters. */
-        fun of(lub: ListUrlBuilder, hideFavorited: () -> Boolean, wnacgTitles: () -> List<String> = { emptyList() }): PandaChaikaMerger? {
+        fun of(
+            lub: ListUrlBuilder,
+            favoritedFilter: () -> FavoritedFilter,
+            wnacgTitles: () -> List<String> = { emptyList() },
+        ): PandaChaikaMerger? {
             if (!Settings.pandaChaikaInSearch.value) return null
             val query = PandaChaikaQuery.of(lub) ?: return null
-            return PandaChaikaMerger(query, searchAccept(lub, hideFavorited), wnacgTitles)
+            return PandaChaikaMerger(query, searchAccept(lub, favoritedFilter), wnacgTitles)
         }
     }
 }
@@ -160,23 +173,45 @@ fun searchCategories(lub: ListUrlBuilder): Int {
 
 /**
  * Whether a gallery of another site shows in the search of [lub]: in its categories, rating and pages, not hidden by
- * the filters, and not favorited when those are hidden.
+ * the filters, matching non-Chinese when requested, and matching [favoritedFilter].
  */
-fun searchAccept(lub: ListUrlBuilder, hideFavorited: () -> Boolean): suspend (BaseGalleryInfo) -> Boolean {
+fun searchAccept(lub: ListUrlBuilder, favoritedFilter: () -> FavoritedFilter): suspend (BaseGalleryInfo) -> Boolean {
     val category = searchCategories(lub)
     val normal = lub.mode == ListUrlBuilder.MODE_NORMAL
     val minRating = if (normal) lub.minRating else -1
     val pageFrom = if (normal) lub.pageFrom else -1
     val pageTo = if (normal) lub.pageTo else -1
+    val excludeChinese = lub.language == EXCLUDE_CHINESE_LANGUAGE_FILTER
+    var cloudSlots: Map<Long, Int>? = null
+    suspend fun cloudSlotOf(gid: Long): Int? {
+        if (gid <= 0 || !Settings.hasSignedIn.value) return null
+        val map = cloudSlots ?: FavoritesIndexSync.cloudFavorites().galleries
+            .associate { it.gid to it.slot }
+            .also { cloudSlots = it }
+        return map[gid]?.takeIf { it in Settings.favCat.indices }
+    }
     return accept@{ info ->
         if (category > 0 && (info.category and category) == 0) return@accept false
         if (minRating > 0 && info.rating < minRating) return@accept false
         if (pageFrom > 0 && info.pages < pageFrom) return@accept false
         if (pageTo > 0 && info.pages > pageTo) return@accept false
+        if (excludeChinese && info.isChinese()) return@accept false
         val filtered = with(EhFilter) { filterTitle(info) || filterUploader(info) || filterTag(info) || filterTagNamespace(info) }
         if (filtered) return@accept false
-        if (EhDB.containLocalFavorites(info.gid)) info.favoriteSlot = GalleryInfo.LOCAL_FAVORITED
-        !(hideFavorited() && info.favoriteSlot != GalleryInfo.NOT_FAVORITED)
+        if (info.favoriteSlot == GalleryInfo.NOT_FAVORITED) {
+            val cloudSlot = cloudSlotOf(info.gid)
+            if (cloudSlot != null) {
+                info.favoriteSlot = cloudSlot
+                info.favoriteName = Settings.favCat.getOrNull(cloudSlot)
+            } else if (EhDB.containLocalFavorites(info.gid)) {
+                info.favoriteSlot = GalleryInfo.LOCAL_FAVORITED
+            }
+        }
+        when (favoritedFilter()) {
+            FavoritedFilter.ALL -> true
+            FavoritedFilter.UNFAVORITED_ONLY -> info.favoriteSlot == GalleryInfo.NOT_FAVORITED
+            FavoritedFilter.FAVORITED_ONLY -> info.favoriteSlot != GalleryInfo.NOT_FAVORITED
+        }
     }
 }
 

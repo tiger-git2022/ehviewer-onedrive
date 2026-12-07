@@ -16,6 +16,8 @@ import com.hippo.ehviewer.restore.BackupPage
 import com.hippo.ehviewer.restore.normalized
 import com.hippo.ehviewer.restore.searchAccept
 import com.hippo.ehviewer.restore.searchCategories
+import com.hippo.ehviewer.ui.main.EXCLUDE_CHINESE_LANGUAGE_FILTER
+import com.hippo.ehviewer.ui.screen.FavoritedFilter
 import java.text.Normalizer
 import kotlin.math.abs
 import moe.tarsin.coroutines.runSuspendCatching
@@ -154,11 +156,16 @@ data class WnacgQuery(
                 }
                 else -> null
             } ?: return null
-            val language = lub.language.takeIf { it in GalleryInfo.S_LANG_TAGS.indices }
-                ?.let { languageOf(GalleryInfo.S_LANG_TAGS[it].substringAfter(':')) ?: "" }
+            val language = when {
+                lub.language == EXCLUDE_CHINESE_LANGUAGE_FILTER -> "-ZH"
+                lub.language in GalleryInfo.S_LANG_TAGS.indices ->
+                    languageOf(GalleryInfo.S_LANG_TAGS[lub.language].substringAfter(':')) ?: ""
+                else -> null
+            }
             return when {
                 language == null -> query
                 language.isEmpty() -> null
+                language == "-ZH" -> if (query.language == "ZH") null else if (query.language != null) query else query.copy(language = "-ZH")
                 query.language != null && query.language != language -> null
                 else -> query.copy(language = language)
             }
@@ -169,6 +176,7 @@ data class WnacgQuery(
             null -> true
             // Most albums of the site not told are in Chinese
             "ZH" -> language == "ZH" || language == null
+            "-ZH" -> language != null && language != "ZH"
             else -> language == wanted
         }
     }
@@ -286,14 +294,14 @@ private const val WNACG_MAX_PAGES = 5
  * For the search of [lub] when on in the settings, with its categories, rating, pages and the filters. [onBlocked] is
  * told when the site asks for its check (see ui/WnacgCheck.kt): the results then have none of its albums.
  */
-fun wnacgMerger(lub: ListUrlBuilder, hideFavorited: () -> Boolean, onBlocked: () -> Unit = {}): BackupMerger<Wnacg.Album>? {
+fun wnacgMerger(lub: ListUrlBuilder, favoritedFilter: () -> FavoritedFilter, onBlocked: () -> Unit = {}): BackupMerger<Wnacg.Album>? {
     if (!Settings.wnacgInSearch.value) return null
     val query = WnacgQuery.of(lub) ?: return null
     val categories = searchCategories(lub)
     if (categories > 0 && categories and WNACG_CATEGORIES == 0) return null
     // No rating on the site: a search of a rating has none of its albums
     if (lub.mode == ListUrlBuilder.MODE_NORMAL && lub.minRating > 0) return null
-    val accept = searchAccept(lub, hideFavorited)
+    val accept = searchAccept(lub, favoritedFilter)
     // A name the tag database did not tell: as the titles of the first page of E-Hentai write it
     var current = query
     return BackupMerger(

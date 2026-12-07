@@ -24,6 +24,7 @@ import com.hippo.ehviewer.client.addQueryParameter
 import com.hippo.ehviewer.client.addQueryParameterIfNotBlank
 import com.hippo.ehviewer.client.ehUrl
 import com.hippo.ehviewer.ui.main.AdvanceTable
+import com.hippo.ehviewer.ui.main.languageSearchTag
 import io.ktor.http.Parameters
 import kotlinx.serialization.Serializable
 
@@ -165,17 +166,15 @@ data class ListUrlBuilder(
             if (category > 0) {
                 addQueryParameter("f_cats", "${EhUtils.invCategory(category)}")
             }
-            // Fork: the language filter also applies to the list without a search ("汉" next to the search bar)
-            val query = (keyword ?: "".takeIf { language != -1 })?.let { keyword ->
-                if (language == -1 || "gid:" in keyword || "l:" in keyword || "language:" in keyword) {
+            // Fork: the language filter also applies to the list without a search ("汉" / crossed "汉" next to the search bar)
+            val langTag = languageSearchTag(language)
+            val query = (keyword ?: "".takeIf { langTag != null })?.let { keyword ->
+                if (langTag == null || "gid:" in keyword || "l:" in keyword || "language:" in keyword) {
                     keyword
+                } else if (keyword.isNotEmpty()) {
+                    "$langTag $keyword"
                 } else {
-                    val tag = GalleryInfo.S_LANG_TAGS[language]
-                    if (keyword.isNotEmpty()) {
-                        "$tag $keyword"
-                    } else {
-                        tag
-                    }
+                    langTag
                 }
             }
             addQueryParameterIfNotBlank("f_search", query)
@@ -218,7 +217,7 @@ data class ListUrlBuilder(
                 }
             }
         }.buildString()
-        MODE_UPLOADER, MODE_TAG -> if (language != -1) {
+        MODE_UPLOADER, MODE_TAG -> languageSearchTag(language)?.let { langTag ->
             // Fork: a tag or an uploader in one language is a search, the tag pages have no language filter
             ehUrl {
                 val tag = requireNotNull(keyword)
@@ -229,13 +228,13 @@ data class ListUrlBuilder(
                     val value = tag.substringAfter(':')
                     if (ns.isEmpty()) "\"$value$\"" else "$ns:\"$value$\""
                 }
-                addQueryParameter("f_search", "$term ${GalleryInfo.S_LANG_TAGS[language]}")
+                addQueryParameter("f_search", "$term $langTag")
                 addQueryParameterIfNotBlank("prev", prev)
                 addQueryParameterIfNotBlank("next", next)
                 addQueryParameterIfNotBlank("seek", jumpTo)
                 addQueryParameterIfNotBlank("range", range.takeIf { it > 0 }?.toString())
             }.buildString()
-        } else {
+        } ?: run {
             val path = if (mode == MODE_UPLOADER) "uploader" else "tag"
             ehUrl([path, requireNotNull(keyword)]) {
                 addQueryParameterIfNotBlank("prev", prev)

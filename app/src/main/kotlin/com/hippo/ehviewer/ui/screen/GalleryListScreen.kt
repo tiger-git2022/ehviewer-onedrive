@@ -115,7 +115,6 @@ import com.hippo.ehviewer.ui.awaitSelectDate
 import com.hippo.ehviewer.ui.destinations.ProgressScreenDestination
 import com.hippo.ehviewer.ui.doGalleryInfoAction
 import com.hippo.ehviewer.ui.main.AdvancedSearchOption
-import com.hippo.ehviewer.ui.main.CHINESE_LANGUAGE_FILTER
 import com.hippo.ehviewer.ui.main.ChineseOnlyButton
 import com.hippo.ehviewer.ui.main.GalleryInfoGridItem
 import com.hippo.ehviewer.ui.main.GalleryInfoListItem
@@ -171,6 +170,7 @@ fun AnimatedVisibilityScope.GalleryListScreen(
 ) = Screen(navigator, recordsGlass = true) {
     val languagePref = if (fromGallery) Settings.linkedLanguageFilter else Settings.languageFilter
     val hideFavoritedPref = if (fromGallery) Settings.linkedHideFavorited else Settings.hideFavoritedInLists
+    val onlyFavoritedPref = if (fromGallery) Settings.linkedOnlyFavorited else Settings.onlyFavoritedInLists
     val searchFieldState = rememberTextFieldState()
     var urlBuilder by viewModel.urlBuilder
     var searchBarExpanded by rememberSaveable { mutableStateOf(false) }
@@ -229,13 +229,14 @@ fun AnimatedVisibilityScope.GalleryListScreen(
     var languageFilter by remember { mutableIntStateOf(languageSetting) }
     LaunchedEffect(languageSetting) { languageFilter = languageSetting }
     LaunchedEffect(Unit) { snapshotFlow { languageFilter }.drop(1).collect { languagePref.value = it } }
-    // Fork: hiding the favorited galleries (the crossed-out heart on the search bar) reloads the list from the first
-    // page when the pages loaded used the other setting: toggled here, or on another list meanwhile. The state reads
-    // the setting once stored, as the pager does
+    // Fork: hiding/showing only favorited galleries reloads the list from the first page when the pages loaded used
+    // another setting: toggled here, or on another list meanwhile. The state reads the setting once stored, as the pager does
     val hideFavorited by hideFavoritedPref.collectAsState()
-    LaunchedEffect(hideFavorited) {
-        val applied = viewModel.hideFavoritedApplied
-        if (applied != null && applied != hideFavorited) {
+    val onlyFavorited by onlyFavoritedPref.collectAsState()
+    val favoritedFilter = FavoritedFilter.of(hideFavorited = hideFavorited, onlyFavorited = onlyFavorited)
+    LaunchedEffect(favoritedFilter) {
+        val applied = viewModel.favoritedFilterApplied
+        if (applied != null && applied != favoritedFilter) {
             urlBuilder.setRange(0)
             data.refresh()
         }
@@ -561,11 +562,11 @@ fun AnimatedVisibilityScope.GalleryListScreen(
         } else {
             null
         },
-        // Fork: "汉" while typing too: the search takes the language filter it sets
+        // Fork: "汉" / crossed "汉" while typing too: the search takes the language filter it sets
         expandedTrailingIcon = {
             ChineseOnlyButton(
-                checked = languageFilter == CHINESE_LANGUAGE_FILTER,
-                onCheckedChange = { on -> languageFilter = if (on) CHINESE_LANGUAGE_FILTER else -1 },
+                language = languageFilter,
+                onLanguageChange = { languageFilter = it },
             )
         },
         trailingIcon = {
@@ -580,20 +581,25 @@ fun AnimatedVisibilityScope.GalleryListScreen(
                     Icon(imageVector = Icons.Outlined.Bookmarks, contentDescription = stringResource(id = R.string.quick_search))
                 }
             }
-            // Fork: hide the favorited galleries, the list reloads once the setting is stored (see above)
+            // Fork: tap hides favorited, long press shows favorited only; the list reloads once stored (see above)
             HideFavoritedButton(
-                checked = hideFavorited,
-                onCheckedChange = { hideFavoritedPref.value = it },
+                filter = favoritedFilter,
+                onFilterChange = { filter ->
+                    Settings.setFavoritedFilter(
+                        fromGallery = fromGallery,
+                        hideFavorited = filter == FavoritedFilter.UNFAVORITED_ONLY,
+                        onlyFavorited = filter == FavoritedFilter.FAVORITED_ONLY,
+                    )
+                },
             )
-            // Fork: Chinese only, refreshing the list; the image limits moved to Settings → EH
+            // Fork: tap for Chinese only, long press for non-Chinese only, refreshing the list
             val filterable = urlBuilder.mode.let { it == MODE_NORMAL || it == MODE_SUBSCRIPTION || it == MODE_TAG || it == MODE_UPLOADER }
             ChineseOnlyButton(
                 // The language of this list, which may differ from the setting when another list changed it
-                checked = urlBuilder.language == CHINESE_LANGUAGE_FILTER,
-                onCheckedChange = { on ->
+                language = urlBuilder.language,
+                onLanguageChange = { language ->
                     // The setting reads back its old value until the next recomposition, so the list takes the new
                     // value itself; reading the setting here left the list unchanged until a second tap
-                    val language = if (on) CHINESE_LANGUAGE_FILTER else -1
                     languageFilter = language
                     // From the first page
                     urlBuilder = urlBuilder.copy(language = language).apply { setRange(0) }
