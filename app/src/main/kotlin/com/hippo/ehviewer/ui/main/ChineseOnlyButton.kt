@@ -1,7 +1,7 @@
 package com.hippo.ehviewer.ui.main
 
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -10,12 +10,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.unit.TextUnit
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.model.GalleryInfo
 
@@ -68,26 +76,57 @@ fun ChineseOnlyButton(
         enabled = enabled,
         modifier = modifier.semantics { contentDescription = description },
     ) {
-        if (excludeChinese) {
-            val color = LocalContentColor.current
-            Box(
-                contentAlignment = Alignment.Center,
-                modifier = Modifier.size(22.dp).drawWithContent {
-                    drawContent()
-                    val inset = 2.dp.toPx()
-                    drawLine(
-                        color = color,
-                        start = Offset(inset, inset),
-                        end = Offset(size.width - inset, size.height - inset),
-                        strokeWidth = 2.dp.toPx(),
-                        cap = StrokeCap.Round,
-                    )
-                },
-            ) {
-                Text(text = "汉", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-            }
-        } else {
-            Text(text = "汉", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        val color = LocalContentColor.current
+        // Avoid clamping titleMedium's 24.sp lineHeight inside a 22.dp box (which pushed "汉" downward off-center);
+        // keep "汉" identically centered across all states and cut a clean gap around the centered diagonal slash.
+        val textStyle = MaterialTheme.typography.titleMedium.copy(
+            fontWeight = FontWeight.Bold,
+            letterSpacing = 0.sp,
+            lineHeight = TextUnit.Unspecified,
+            platformStyle = PlatformTextStyle(includeFontPadding = false),
+            lineHeightStyle = LineHeightStyle(LineHeightStyle.Alignment.Center, LineHeightStyle.Trim.Both),
+        )
+        Box(
+            contentAlignment = Alignment.Center,
+            modifier = Modifier
+                .fillMaxSize()
+                .then(
+                    if (excludeChinese) {
+                        Modifier
+                            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+                            .drawWithContent {
+                                drawContent()
+                                val half = maxOf(9.dp.toPx(), textStyle.fontSize.toPx() * 0.56f)
+                                    .coerceAtMost(size.minDimension * 0.34f)
+                                val start = Offset(center.x - half, center.y - half)
+                                val end = Offset(center.x + half, center.y + half)
+                                drawLine(
+                                    color = Color.Black,
+                                    start = start,
+                                    end = end,
+                                    strokeWidth = 3.5.dp.toPx(),
+                                    cap = StrokeCap.Round,
+                                    blendMode = BlendMode.Clear,
+                                )
+                                drawLine(
+                                    color = color,
+                                    start = start,
+                                    end = end,
+                                    strokeWidth = 2.dp.toPx(),
+                                    cap = StrokeCap.Round,
+                                )
+                            }
+                    } else {
+                        Modifier
+                    },
+                ),
+        ) {
+            Text(
+                text = "汉",
+                style = textStyle,
+                maxLines = 1,
+                softWrap = false,
+            )
         }
     }
 }
