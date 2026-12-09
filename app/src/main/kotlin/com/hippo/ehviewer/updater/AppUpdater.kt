@@ -50,14 +50,20 @@ import tachiyomi.data.release.Release
 // Fork: updates come from the GitHub releases of this repository instead of the official Codeberg
 // repository, so the official build never replaces the fork (they share the same signing key).
 // The Build APK workflow publishes a release ("v3.18.0", before "v1.15.0-t3") for every push to main, see ForkVersion.
+const val PROXY_ORIGIN = "https://gh.19890704.xyz"
+const val PROXY_GITHUB_PREFIX = "$PROXY_ORIGIN/github/"
 const val API_URL = "https://api.github.com/repos/${BuildConfig.REPO_NAME}"
 const val LATEST_RELEASE_URL = "$API_URL/releases/latest"
+const val PROXY_API_URL = "$PROXY_ORIGIN/api/repos/${BuildConfig.REPO_NAME}"
+const val PROXY_LATEST_RELEASE_URL = "$PROXY_API_URL/releases/latest"
 
 // The workflow attaches update.json, the API's release object for that release, to every release. It is served like
 // any release download, while api.github.com allows 60 requests an hour per IP without login, which shared
 // mobile-network IPs often use up (HTTP 403). Releases from before the manifest existed fall back to the API.
 const val RELEASES_URL = "https://github.com/${BuildConfig.REPO_NAME}/releases"
 const val LATEST_MANIFEST_URL = "$RELEASES_URL/latest/download/update.json"
+const val PROXY_RELEASES_URL = "$PROXY_GITHUB_PREFIX${BuildConfig.REPO_NAME}/releases"
+const val PROXY_LATEST_MANIFEST_URL = "$PROXY_RELEASES_URL/latest/download/update.json"
 
 // Fork: the update interval that checks once on every app start, the default
 const val UPDATE_ON_LAUNCH = -1
@@ -121,12 +127,22 @@ object AppUpdater {
         }
         if (forceCheck || due) {
             Settings.lastUpdateTime = now.epochSeconds
-            val release = fetchRelease(LATEST_MANIFEST_URL, LATEST_RELEASE_URL)
+            val (release, usedProxy) = runSuspendCatching {
+                fetchRelease(PROXY_LATEST_MANIFEST_URL, PROXY_LATEST_RELEASE_URL) to true
+            }.getOrElse {
+                fetchRelease(LATEST_MANIFEST_URL, LATEST_RELEASE_URL) to false
+            }
             checkedThisLaunch = true
             val latestVersion = release.version.removePrefix("v")
             if (ForkVersion.isNewer(latestVersion, BuildConfig.RAW_VERSION_NAME)) {
+                val rawLink = release.getDownloadLink()
+                val downloadLink = if (usedProxy && rawLink.startsWith("https://github.com/")) {
+                    PROXY_GITHUB_PREFIX + rawLink.removePrefix("https://github.com/")
+                } else {
+                    rawLink
+                }
                 // The release notes list the changes since the previous release
-                return EhRelease(latestVersion, release.info, release.getDownloadLink(), release.releaseLink)
+                return EhRelease(latestVersion, release.info, downloadLink, release.releaseLink)
             }
         }
         return null
@@ -140,6 +156,19 @@ object AppUpdater {
      * attempt goes on where it stopped, see [DOWNLOAD_ATTEMPTS].
      */
     suspend fun downloadUpdate(url: String, path: Path, onProgress: (done: Long, total: Long?) -> Unit = { _, _ -> }) {
+        try {
+            downloadUpdateFrom(url, path, onProgress)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (!url.startsWith(PROXY_GITHUB_PREFIX)) throw e
+            path.toFile().delete()
+            val directUrl = "https://github.com/" + url.removePrefix(PROXY_GITHUB_PREFIX)
+            downloadUpdateFrom(directUrl, path, onProgress)
+        }
+    }
+
+    private suspend fun downloadUpdateFrom(url: String, path: Path, onProgress: (done: Long, total: Long?) -> Unit) {
         // The fork's releases are APKs, a zip (upstream's CI artifacts) is unpacked while it downloads and starts over
         val resumable = !url.endsWith("zip")
         val file = path.toFile()
