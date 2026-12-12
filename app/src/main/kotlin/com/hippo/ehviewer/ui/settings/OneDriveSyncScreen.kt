@@ -32,6 +32,7 @@ import com.hippo.ehviewer.asMutableState
 import com.hippo.ehviewer.collectAsState
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.sync.AutoDownload
+import com.hippo.ehviewer.sync.AutoDownloadIssueStage
 import com.hippo.ehviewer.sync.CLOUD_SLOT_COUNT
 import com.hippo.ehviewer.sync.CloudFavoritesWorkInfo
 import com.hippo.ehviewer.sync.FavoritesIndexSync
@@ -344,16 +345,22 @@ fun AnimatedVisibilityScope.OneDriveSyncScreen(navigator: DestinationsNavigator)
                             // Fork: 「待下载」 of the local favorites too, see ToDownload
                             val toDownloadName = stringResource(id = R.string.local_favorites_to_download)
                             fun slotName(slot: Int) = if (slot == AutoDownload.TO_DOWNLOAD_SLOT) toDownloadName else Settings.favCat[slot]
+                            val autoDownloadSummary = if (chosenSlots.isEmpty()) {
+                                stringResource(id = R.string.onedrive_sync_auto_download_off)
+                            } else {
+                                val base = stringResource(
+                                    id = R.string.onedrive_sync_auto_download_summary,
+                                    chosenSlots.joinToString(separator) { slotFormat.format(slotName(it)) },
+                                )
+                                if (chosenSlots.any { it >= 0 } && status?.readBefore == false) {
+                                    "$base\n${stringResource(id = R.string.onedrive_sync_auto_download_waiting_refresh)}"
+                                } else {
+                                    base
+                                }
+                            }
                             Preference(
                                 title = stringResource(id = R.string.onedrive_sync_auto_download),
-                                summary = if (chosenSlots.isEmpty()) {
-                                    stringResource(id = R.string.onedrive_sync_auto_download_off)
-                                } else {
-                                    stringResource(
-                                        id = R.string.onedrive_sync_auto_download_summary,
-                                        chosenSlots.joinToString(separator) { slotFormat.format(slotName(it)) },
-                                    )
-                                },
+                                summary = autoDownloadSummary,
                             ) {
                                 launch {
                                     val chosen = awaitResult(chosenSlots, title = R.string.onedrive_sync_auto_download) {
@@ -370,6 +377,30 @@ fun AnimatedVisibilityScope.OneDriveSyncScreen(navigator: DestinationsNavigator)
                                         }
                                     }
                                     autoDownloadSlots = chosen.sorted().joinToString(",")
+                                }
+                            }
+                            // Fork: show the latest auto-download failure reason with tap-to-retry
+                            val activeAutoDownloadIssue by AutoDownload.issue.collectAsState()
+                            val savedAutoDownloadError by OneDriveSyncState.autoDownloadError.collectAsState()
+                            val savedAutoDownloadStage by OneDriveSyncState.autoDownloadErrorStage.collectAsState()
+                            val savedAutoDownloadTime by OneDriveSyncState.autoDownloadErrorTime.collectAsState()
+                            val displayedError = activeAutoDownloadIssue?.message ?: savedAutoDownloadError
+                            val displayedStage = activeAutoDownloadIssue?.stage
+                                ?: AutoDownload.stageFromKey(savedAutoDownloadStage)
+                                ?: AutoDownloadIssueStage.DOWNLOAD
+                            val displayedErrorTime = activeAutoDownloadIssue?.time ?: savedAutoDownloadTime
+                            if (chosenSlots.isNotEmpty() && !displayedError.isNullOrBlank()) {
+                                Preference(
+                                    title = stringResource(id = R.string.onedrive_sync_auto_download_last_error),
+                                    summary = stringResource(
+                                        id = R.string.onedrive_sync_auto_download_last_error_summary,
+                                        if (displayedErrorTime > 0L) dateTime(displayedErrorTime) else "",
+                                        stringResource(id = displayedStage.labelRes),
+                                        displayedError,
+                                    ).trimStart(' ', '·'),
+                                ) {
+                                    AutoDownload.retryNow()
+                                    launch { snackbar(string(R.string.onedrive_sync_auto_download_retrying)) }
                                 }
                             }
                             // Fork: the download label of each chosen slot

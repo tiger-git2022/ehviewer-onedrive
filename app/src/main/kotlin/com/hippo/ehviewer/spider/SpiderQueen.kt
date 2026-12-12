@@ -32,6 +32,7 @@ import com.hippo.ehviewer.client.EhUrl.getGalleryDetailUrl
 import com.hippo.ehviewer.client.EhUrl.referer
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.exception.FatalException
+import com.hippo.ehviewer.client.exception.IpBannedException
 import com.hippo.ehviewer.client.exception.QuotaExceededException
 import com.hippo.ehviewer.download.PartialDownloads
 import com.hippo.ehviewer.util.displayString
@@ -639,7 +640,9 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
                                 previousPToken,
                             )
                         }.getOrElse {
-                            if (it is FatalException) throw it
+                            // Fork: api.php (s.exhentai.org / api.e-hentai.org) can be banned on a proxy node while HTML
+                            // pages still work: fall back to HTML once; if the IP is banned there too, getGalleryPage throws FatalException.
+                            if (it is FatalException && it !is IpBannedException) throw it
                             forceHtml = true
                             return@repeat
                         }.let {
