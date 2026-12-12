@@ -28,7 +28,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -454,10 +456,13 @@ object FavoritesIndexSync {
             var rounds = 0
             // A check of a sync may start another refresh meanwhile: it goes on here
             do {
-                if (readPages(widen, uploadIfDue)) OneDriveSync.uploadFavoritesIndex()
+                if (readPages(widen, uploadIfDue)) {
+                    mutableWorkProgress.value = StepProgress(R.string.onedrive_sync_step_upload_index)
+                    OneDriveSync.uploadFavoritesIndex()
+                }
                 if (widen) OneDriveSyncState.withMutableSnapshot { it[OneDriveSyncState.cloudFavoritesFullRequested] = false }
                 widen = false
-                lookUpJapaneseTitles(currentIndex(), limit = Int.MAX_VALUE, progress = mutableWorkProgress, wait = true, onBatch = uploadIfDue)
+                lookUpJapaneseTitles(limit = Int.MAX_VALUE, progress = mutableWorkProgress, wait = true, onBatch = uploadIfDue)
             } while (hasUnfinishedRefresh(userKey()) && ++rounds < 3)
             lookUpPandaTitles(onBatch = uploadIfDue)
             mutableWorkProgress.value = StepProgress(R.string.onedrive_sync_step_upload_index)
@@ -868,13 +873,14 @@ object FavoritesIndexSync {
             runEhStep {
                 // Not shown: the sync shows its own steps
                 val progress = MutableStateFlow<StepProgress?>(null)
-                lookUpJapaneseTitles(currentIndex(), TITLE_LOOKUPS_PER_SYNC, progress)
+                lookUpJapaneseTitles(limit = TITLE_LOOKUPS_PER_SYNC, progress = progress)
                 // Many favorites without a Japanese title (the first sync of a large list): the work looks them up
-                val index = currentIndex()
                 val cloud = current()
-                if (FavoritesIndexMerger.missingJapaneseTitles(index, limit = 1, cloud.defaultTitles).isNotEmpty() ||
-                    pandaDue() && FavoritesIndexMerger.missingPandaTitles(index, cloud).isNotEmpty()
-                ) {
+                val local = localIndexed()
+                val hasMissingJpn = FavoritesIndexMerger.missingJapaneseTitles(local, cloud, limit = 1).isNotEmpty()
+                val hasMissingPanda = !hasMissingJpn && pandaDue() &&
+                    FavoritesIndexMerger.pendingPandaGids(cloud).let { it.isNotEmpty() && FavoritesIndexMerger.missingPandaTitles(local, cloud, it).isNotEmpty() }
+                if (hasMissingJpn || hasMissingPanda) {
                     enqueueCloudFavoritesWork(appCtx)
                 }
             }
@@ -905,8 +911,8 @@ object FavoritesIndexSync {
         if (!Settings.hasSignedIn.value) return@withContext Status()
         val user = userKey()
         val pending = mutex.withLock { loadCheckpointLocked()?.takeIf { it.userKey == user } }
-        val missing = FavoritesIndexMerger.missingJapaneseTitles(currentIndex(), Int.MAX_VALUE, current().defaultTitles).size
         val cloud = current()
+        val missing = FavoritesIndexMerger.missingJapaneseTitles(localIndexed(), cloud, Int.MAX_VALUE).size
         val now = now()
         val verifyCp = pending?.takeUnless { it.full }?.slots?.firstNotNullOfOrNull { slot ->
             runCatching { verifyCheckpointStore.load(slot) }.getOrNull()
@@ -925,17 +931,13 @@ object FavoritesIndexSync {
         )
     }
 
-    private suspend fun currentIndex(): FavoritesIndex {
-        val local = EhDB.getLocalFavoritesWithGallery().map { (_, gallery) -> gallery.toIndexed(NO_CLOUD_SLOT) }
-        return FavoritesIndexMerger.buildIndex(local, current(), deviceId = "", deviceName = "", now = now())
-    }
+    private suspend fun localIndexed(): List<IndexedGallery> = EhDB.getLocalFavoritesWithGallery().map { (_, gallery) -> gallery.toIndexed(NO_CLOUD_SLOT) }
 
     /**
      * Looks up the Japanese titles the index does not have yet, at most [limit]. With [wait] it waits for a lookup
      * running elsewhere, otherwise it leaves them to that one. [onBatch] runs after every saved batch.
      */
     private suspend fun lookUpJapaneseTitles(
-        index: FavoritesIndex,
         limit: Int,
         progress: MutableStateFlow<StepProgress?>,
         part: ClosedFloatingPointRange<Float> = 0f..1f,
@@ -948,7 +950,7 @@ object FavoritesIndexSync {
             return
         }
         try {
-            val missing = FavoritesIndexMerger.missingJapaneseTitles(index, limit, current().defaultTitles, fromEnd = lookUpFromEnd())
+            val missing = FavoritesIndexMerger.missingJapaneseTitles(localIndexed(), current(), limit, fromEnd = lookUpFromEnd())
             if (missing.isEmpty()) return
             var found = 0
             var requested = false
@@ -982,7 +984,9 @@ object FavoritesIndexSync {
      */
     private suspend fun lookUpPandaTitles(onBatch: suspend () -> Unit) {
         if (!pandaDue()) return
-        val missing = FavoritesIndexMerger.missingPandaTitles(currentIndex(), current())
+        val cloud = current()
+        val candidates = FavoritesIndexMerger.pendingPandaGids(cloud)
+        val missing = if (candidates.isEmpty()) emptyList() else FavoritesIndexMerger.missingPandaTitles(localIndexed(), cloud, candidates)
         var failures = 0
         var error: String? = null
         for ((i, gallery) in missing.withIndex()) {
@@ -1055,11 +1059,11 @@ object FavoritesIndexSync {
 
     /**
      * Uploads the index if it changed. Runs inside [OneDriveSync.sync], and for [CloudFavoritesWork] through
-     * [OneDriveSync.uploadFavoritesIndex].
+     * [OneDriveSync.uploadFavoritesIndex] (with [reportToWork] so the notification and banner show real progress).
      */
-    suspend fun sync(deviceId: String, deviceName: String) {
+    suspend fun sync(deviceId: String, deviceName: String, reportToWork: Boolean = false) {
         try {
-            val version = syncIndex(deviceId, deviceName)
+            val version = syncIndex(deviceId, deviceName, reportToWork)
             OneDriveSync.favoritesIndexSynced(version)
         } finally {
             mutableProgress.value = null
@@ -1067,15 +1071,19 @@ object FavoritesIndexSync {
     }
 
     /** Returns the version of the cloud favorites changes the uploaded index includes. */
-    private suspend fun syncIndex(deviceId: String, deviceName: String): Long {
+    private suspend fun syncIndex(deviceId: String, deviceName: String, reportToWork: Boolean): Long {
         if (!OneDriveSyncState.exportFavoritesIndex.value) {
             val version = OneDriveSync.favoritesIndexVersion()
             removeExport()
             return version
         }
+        val report: (StepProgress) -> Unit = { step ->
+            mutableProgress.value = step
+            if (reportToWork) mutableWorkProgress.value = step
+        }
         // Fork: the manifest and the shards are listed at once, shards already there are not uploaded again
-        mutableProgress.value = StepProgress(R.string.onedrive_sync_step_upload_index, part = StepProgress.BUILD)
-        var listing = adoptLatest(OneDriveClient.list(SHARDS_FOLDER))
+        report(StepProgress(R.string.onedrive_sync_step_upload_index, part = StepProgress.BUILD))
+        var listing = adoptLatest(OneDriveClient.list(SHARDS_FOLDER), report)
         var remote = listing[FavoritesExportCache.MANIFEST_FILE]
         val signedIn = Settings.hasSignedIn.value
         val buildState = BuiltIndex(SystemClock.elapsedRealtime(), userKey(), signedIn, deviceId, deviceName, remote?.eTag)
@@ -1087,27 +1095,49 @@ object FavoritesIndexSync {
             return cleanVersion
         }
         val cache = exportCache
-        // Fork: build the index and write its shards inside one scope so the large FavoritesIndex is eligible for GC
-        // before network uploads or a precondition retry's adoptLatest run
+        // Fork: keep local/cloud/built lifetimes strictly disjoint and sort built.galleries in place so 100k+
+        // favorites stay well within Android's 512 MiB largeHeap without GC thrashing
         val buildManifest: suspend (Boolean) -> Pair<Long, FavoritesManifest> = { prune ->
+            report(StepProgress(R.string.onedrive_sync_step_build_index, part = StepProgress.BUILD))
             // Before reading: the changes up to this version are in the index built now, a later one keeps it waiting
             val v = OneDriveSync.favoritesIndexVersion()
-            val local = EhDB.getLocalFavoritesWithGallery().map { (_, gallery) -> gallery.toIndexed(NO_CLOUD_SLOT) }
-            // Without an E-Hentai account the cloud favorites are unknown, the names of the slots too
-            val cloud = if (signedIn) current() else CloudFavorites()
-            val built = FavoritesIndexMerger.buildIndex(local, cloud, deviceId, deviceName, now())
-            if (prune && signedIn) {
-                // Titles of galleries the index no longer lists: nothing to upload
-                update(markChanged = false) { currentCloud -> FavoritesIndexMerger.pruneTitles(currentCloud, built) }
+            val built = run {
+                val local = localIndexed()
+                // Without an E-Hentai account the cloud favorites are unknown, the names of the slots too
+                val cloud = if (signedIn) current() else CloudFavorites()
+                if (prune && signedIn && (cloud.japaneseTitles.isNotEmpty() || cloud.defaultTitles.isNotEmpty() || cloud.pandaTitles.isNotEmpty())) {
+                    val keepGids = HashSet<Long>((local.size + cloud.galleries.size) * 2).apply {
+                        local.forEach { add(it.gid) }
+                        cloud.galleries.forEach { add(it.gid) }
+                    }
+                    // Prune before allocating the full FavoritesIndex so CloudFavoritesStore.save never overlaps with built
+                    if (FavoritesIndexMerger.pruneTitles(cloud, keepGids) !== cloud) {
+                        update(markChanged = false) { currentCloud -> FavoritesIndexMerger.pruneTitles(currentCloud, keepGids) }
+                    }
+                }
+                FavoritesIndexMerger.buildIndex(local, cloud, deviceId, deviceName, now())
             }
-            v to withContext(Dispatchers.IO) { cache.build(built) }
+            val manifest = withContext(Dispatchers.IO) {
+                val ctx = currentCoroutineContext()
+                cache.build(
+                    index = built,
+                    sortInPlace = true,
+                    onProgress = { done, total ->
+                        report(StepProgress(R.string.onedrive_sync_step_build_index, done, total, StepProgress.BUILD))
+                    },
+                    onEachShard = {
+                        ctx.ensureActive()
+                        Thread.yield()
+                    },
+                )
+            }
+            v to manifest
         }
 
         for (attempt in 0 until MAX_ATTEMPTS) {
-            mutableProgress.value = StepProgress(R.string.onedrive_sync_step_upload_index, part = StepProgress.BUILD)
             val last = withContext(Dispatchers.IO) { cache.manifest() }
             val (version, manifest) = buildManifest(attempt == 0)
-            mutableProgress.value = StepProgress(R.string.onedrive_sync_step_upload_index, part = StepProgress.UPLOAD)
+            report(StepProgress(R.string.onedrive_sync_step_upload_index, part = StepProgress.UPLOAD))
             val storedETag = OneDriveSyncState.favoritesIndexETag.value
             val uploaded = listing.keys.mapNotNullTo(HashSet()) { FavoritesExportCache.hashOf(it) }
             if (remote != null && remote.eTag == storedETag && last != null && last.sameContent(manifest) && manifest.shards.all { it.hash in uploaded }) {
@@ -1119,12 +1149,17 @@ object FavoritesIndexSync {
             // Shards first: whoever reads the new manifest finds all of its shards. A shard is named by its content, one
             // already there (written by another device too) is the same file
             val missing = manifest.shards.filter { it.hash !in uploaded }
-            for ((i, shard) in missing.withIndex()) {
-                mutableProgress.value = StepProgress(R.string.onedrive_sync_step_upload_index, i, missing.size, StepProgress.UPLOAD)
-                try {
-                    OneDriveClient.upload("$SHARDS_FOLDER/${GidShards.fileName(FavoritesExportCache.SHARD_PREFIX, shard.hash)}", cache.shardFile(shard.hash), eTag = null)
-                } catch (_: OneDrivePreconditionException) {
-                    // Uploaded meanwhile
+            if (missing.isNotEmpty()) {
+                report(StepProgress(R.string.onedrive_sync_step_upload_index, 0, missing.size, StepProgress.UPLOAD))
+                for ((i, shard) in missing.withIndex()) {
+                    currentCoroutineContext().ensureActive()
+                    report(StepProgress(R.string.onedrive_sync_step_upload_index, i, missing.size, StepProgress.UPLOAD))
+                    try {
+                        OneDriveClient.upload("$SHARDS_FOLDER/${GidShards.fileName(FavoritesExportCache.SHARD_PREFIX, shard.hash)}", cache.shardFile(shard.hash), eTag = null)
+                    } catch (_: OneDrivePreconditionException) {
+                        // Uploaded meanwhile
+                    }
+                    report(StepProgress(R.string.onedrive_sync_step_upload_index, i + 1, missing.size, StepProgress.UPLOAD))
                 }
             }
             val output = File(syncDir, "favorites_manifest.upload")
@@ -1135,7 +1170,7 @@ object FavoritesIndexSync {
             } catch (e: OneDrivePreconditionException) {
                 if (attempt == MAX_ATTEMPTS - 1) throw e
                 // Another device wrote its index meanwhile: take its newer cloud part, then write again
-                listing = adoptLatest(OneDriveClient.list(SHARDS_FOLDER))
+                listing = adoptLatest(OneDriveClient.list(SHARDS_FOLDER), report)
                 remote = listing[FavoritesExportCache.MANIFEST_FILE]
                 continue
             } finally {
@@ -1154,12 +1189,16 @@ object FavoritesIndexSync {
             val keep = manifest.shards.mapTo(HashSet()) { it.hash }
             last?.shards?.mapTo(keep) { it.hash }
             val oldBefore = Clock.System.now() - SHARD_GRACE
-            listing.values.forEach { item ->
-                val hash = FavoritesExportCache.hashOf(item.name) ?: return@forEach
-                val modified = item.lastModified?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: return@forEach
-                if (hash !in keep && modified < oldBefore) {
-                    runCatching { OneDriveClient.delete("$SHARDS_FOLDER/${item.name}") }.onFailure { logcat(TAG, it) }
-                }
+            val stale = listing.values.filter { item ->
+                val hash = FavoritesExportCache.hashOf(item.name) ?: return@filter false
+                val modified = item.lastModified?.let { runCatching { Instant.parse(it) }.getOrNull() } ?: return@filter false
+                hash !in keep && modified < oldBefore
+            }
+            for ((i, item) in stale.withIndex()) {
+                currentCoroutineContext().ensureActive()
+                report(StepProgress(R.string.onedrive_sync_step_clean_index, i, stale.size, StepProgress.UPLOAD))
+                runCatching { OneDriveClient.delete("$SHARDS_FOLDER/${item.name}") }.onFailure { logcat(TAG, it) }
+                report(StepProgress(R.string.onedrive_sync_step_clean_index, i + 1, stale.size, StepProgress.UPLOAD))
             }
             withContext(Dispatchers.IO) { cache.cleanUp(manifest.shards.mapTo(HashSet()) { it.hash }) }
             // Only now: until the manifest is up, readers of format 1 keep the single file
@@ -1229,9 +1268,9 @@ object FavoritesIndexSync {
      * newer manifest is read (its upload replaced shards of the one listed), the same one is missing shards for good
      * (deleted by hand) and nobody can read it, it is written over. Returns the listing the upload goes on with.
      */
-    private suspend fun adoptLatest(listing: Map<String, RemoteItem>): Map<String, RemoteItem> {
+    private suspend fun adoptLatest(listing: Map<String, RemoteItem>, report: (StepProgress) -> Unit): Map<String, RemoteItem> {
         val listed = listing[FavoritesExportCache.MANIFEST_FILE]
-        if (adoptRemote(listed)) return listing
+        if (adoptRemote(listed, report)) return listing
         val again = OneDriveClient.list(SHARDS_FOLDER)
         val now = again[FavoritesExportCache.MANIFEST_FILE]
         if (now != null && now.eTag == listed?.eTag) {
@@ -1239,7 +1278,7 @@ object FavoritesIndexSync {
             return again
         }
         // Never written over with what this device knows while another device is writing
-        if (!adoptRemote(now)) throw IOException("The favorites index on OneDrive changed while it was read")
+        if (!adoptRemote(now, report)) throw IOException("The favorites index on OneDrive changed while it was read")
         return again
     }
 
@@ -1248,7 +1287,7 @@ object FavoritesIndexSync {
      * up in any case: a device that already looked them up spares this one the work. Fork: only the shards not in the
      * cache are downloaded. False when it could not be read whole: gone meanwhile, a shard missing, invalid.
      */
-    private suspend fun adoptRemote(remote: RemoteItem?): Boolean {
+    private suspend fun adoptRemote(remote: RemoteItem?, report: (StepProgress) -> Unit): Boolean {
         if (remote == null || remote.eTag == OneDriveSyncState.favoritesIndexETag.value) return true
         val cache = exportCache
         val download = File(syncDir, "favorites_manifest.download")
@@ -1270,7 +1309,13 @@ object FavoritesIndexSync {
                 return false
             }
             val galleries = ArrayList<IndexedGallery>(manifest.count.coerceAtLeast(0))
-            for (shard in manifest.shards) {
+            val adoptedFingerprints = HashMap<String, Long>(manifest.shards.size * 2)
+            val totalShards = manifest.shards.size
+            if (totalShards > 0) {
+                report(StepProgress(R.string.onedrive_sync_step_adopt_index, 0, totalShards, StepProgress.BUILD))
+            }
+            for ((i, shard) in manifest.shards.withIndex()) {
+                currentCoroutineContext().ensureActive()
                 val file = cache.shardFile(shard.hash)
                 val cached = if (file.exists()) {
                     runCatching { withContext(Dispatchers.IO) { cache.readShard(shard.hash) } }
@@ -1285,7 +1330,9 @@ object FavoritesIndexSync {
                     null
                 }
                 if (cached != null) {
+                    adoptedFingerprints[shard.hash] = FavoritesExportCache.fingerprintOf(cached)
                     galleries += cached
+                    report(StepProgress(R.string.onedrive_sync_step_adopt_index, i + 1, totalShards, StepProgress.BUILD))
                     continue
                 }
                 val temp = File(file.parentFile, "${file.name}.download")
@@ -1308,8 +1355,12 @@ object FavoritesIndexSync {
                     file.delete()
                     return false
                 }
+                adoptedFingerprints[shard.hash] = FavoritesExportCache.fingerprintOf(downloaded)
                 galleries += downloaded
+                report(StepProgress(R.string.onedrive_sync_step_adopt_index, i + 1, totalShards, StepProgress.BUILD))
             }
+            // Fork: persist fingerprints of adopted shards so the build step reuses them without re-gzipping every shard
+            withContext(Dispatchers.IO) { cache.saveFingerprints(adoptedFingerprints) }
             val index = cache.index(manifest, galleries)
             update { cloud -> FavoritesIndexMerger.withRemoteTitles(FavoritesIndexMerger.adopt(cloud, index), index) }
             // Its shard ranges are kept by the next write

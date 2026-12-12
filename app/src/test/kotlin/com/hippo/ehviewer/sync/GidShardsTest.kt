@@ -201,4 +201,58 @@ class GidShardsTest {
         assertTrue(!strayTmp.exists())
         assertTrue(!strayDownload.exists())
     }
+
+    @Test
+    fun exportReportsProgressSavesAdoptedFingerprintsAndFlushesIncrementally() {
+        val exportDir = File(dir, "export-progress")
+        val cache = FavoritesExportCache(exportDir, json)
+        val galleries = ArrayList((1L..10_000L).map { gallery(it) })
+        val index = FavoritesIndex(updatedAt = 1, deviceId = "d", galleries = galleries)
+
+        // Interrupt after 9 shards: first 8 shards should already have fingerprints flushed to disk
+        var ticks = 0
+        var interrupted = false
+        try {
+            cache.build(
+                index = index,
+                sortInPlace = true,
+                onEachShard = { if (++ticks == 10) error("simulated cancel") },
+            )
+        } catch (_: IllegalStateException) {
+            interrupted = true
+        }
+        assertTrue(interrupted)
+        val shardsBeforeResume = exportDir.listFiles()!!.filter { it.name.startsWith("shard-") && it.name.endsWith(".json.gz") }
+            .associate { it.name to it.lastModified() }
+        assertTrue(shardsBeforeResume.size >= 8)
+        Thread.sleep(20)
+
+        // Resume build with progress callback: progress runs 0/10 .. 10/10 and reuses earlier shards
+        val progressSteps = ArrayList<Pair<Int, Int>>()
+        val manifest = cache.build(
+            index = index,
+            sortInPlace = true,
+            onProgress = { done, total -> progressSteps += done to total },
+        )
+        assertEquals(10, manifest.shards.size)
+        assertEquals((0..10).map { it to 10 }, progressSteps)
+
+        // Adopted shards whose fingerprints are saved explicitly are reused without re-writing
+        val adoptedDir = File(dir, "export-adopted")
+        val adoptedCache = FavoritesExportCache(adoptedDir, json)
+        adoptedDir.mkdirs()
+        val adoptedFps = HashMap<String, Long>()
+        manifest.shards.forEach { shard ->
+            cache.shardFile(shard.hash).copyTo(adoptedCache.shardFile(shard.hash), overwrite = true)
+            adoptedFps[shard.hash] = FavoritesExportCache.fingerprintOf(adoptedCache.readShard(shard.hash))
+        }
+        adoptedCache.saveManifest(manifest)
+        adoptedCache.saveFingerprints(adoptedFps)
+        val beforeAdopted = adoptedDir.listFiles()!!.filter { it.name.startsWith("shard-") }.associate { it.name to it.lastModified() }
+        Thread.sleep(20)
+        val rebuilt = adoptedCache.build(index)
+        assertEquals(manifest.shards.map { it.hash }, rebuilt.shards.map { it.hash })
+        val afterAdopted = adoptedDir.listFiles()!!.filter { it.name.startsWith("shard-") }.associate { it.name to it.lastModified() }
+        assertEquals(beforeAdopted, afterAdopted)
+    }
 }

@@ -21,9 +21,10 @@ class CloudFavoritesStore(private val dir: File, private val json: Json) {
         if (!metaFile.exists()) return null
         val meta = json.decodeFromString(CloudFavoritesMeta.serializer(), metaFile.readText())
         if (meta.version > FAVORITES_INDEX_VERSION) return null
-        val ordered = ArrayList<Pair<Long, IndexedGallery>>()
-        val japaneseTitles = HashMap<Long, String>()
-        val defaultTitles = HashMap<Long, String>()
+        val estimated = meta.parts.size * GidShards.INITIAL_COUNT
+        val ordered = ArrayList<Pair<Long, IndexedGallery>>(estimated)
+        val japaneseTitles = HashMap<Long, String>(estimated)
+        val defaultTitles = HashMap<Long, String>(estimated)
         val pandaTitles = HashMap<Long, String>()
         meta.parts.forEach { part ->
             val content = GidShards.readGzip(json, CloudFavoritesPart.serializer(), File(dir, GidShards.fileName(PART_PREFIX, part.hash)))
@@ -34,7 +35,13 @@ class CloudFavoritesStore(private val dir: File, private val json: Json) {
         }
         ordered.sortBy { it.first }
         this.meta = meta
-        orders = ordered.associate { it.second.gid to it.first }
+        val newOrders = HashMap<Long, Long>(ordered.size * 2)
+        val galleries = ArrayList<IndexedGallery>(ordered.size)
+        ordered.forEach { (order, gallery) ->
+            newOrders[gallery.gid] = order
+            galleries += gallery
+        }
+        orders = newOrders
         return CloudFavorites(
             userKey = meta.userKey,
             updatedAt = meta.updatedAt,
@@ -42,7 +49,7 @@ class CloudFavoritesStore(private val dir: File, private val json: Json) {
             fullReadAt = meta.fullReadAt,
             fullReadCount = meta.fullReadCount,
             slotNames = meta.slotNames,
-            galleries = ordered.map { it.second },
+            galleries = galleries,
             japaneseTitles = japaneseTitles,
             defaultTitles = defaultTitles,
             pandaTitles = pandaTitles,
@@ -52,12 +59,21 @@ class CloudFavoritesStore(private val dir: File, private val json: Json) {
     /** Saves [cloud], writing only the parts whose content changed since the last load or save. */
     fun save(cloud: CloudFavorites) {
         val galleryOrders = GidShards.orders(cloud.galleries.map { it.gid }, orders)
-        val gids = sortedSetOf<Long>().apply {
-            cloud.galleries.mapTo(this) { it.gid }
-            addAll(cloud.japaneseTitles.keys)
-            addAll(cloud.defaultTitles.keys)
-            addAll(cloud.pandaTitles.keys)
-        }.toLongArray()
+        // Fork: primitive LongArray sort + dedup avoids TreeSet<Long> boxing and GC pressure on 100k+ favorites
+        val rawGids = LongArray(cloud.galleries.size + cloud.japaneseTitles.size + cloud.defaultTitles.size + cloud.pandaTitles.size)
+        var pos = 0
+        cloud.galleries.forEach { rawGids[pos++] = it.gid }
+        cloud.japaneseTitles.keys.forEach { rawGids[pos++] = it }
+        cloud.defaultTitles.keys.forEach { rawGids[pos++] = it }
+        cloud.pandaTitles.keys.forEach { rawGids[pos++] = it }
+        rawGids.sort()
+        var uniqueCount = 0
+        for (i in rawGids.indices) {
+            if (uniqueCount == 0 || rawGids[i] != rawGids[uniqueCount - 1]) {
+                rawGids[uniqueCount++] = rawGids[i]
+            }
+        }
+        val gids = if (uniqueCount == rawGids.size) rawGids else rawGids.copyOf(uniqueCount)
         val previous = meta?.parts.orEmpty()
         val ranges = GidShards.split(gids, previous.map { it.minGid })
         val minGids = LongArray(ranges.size) { ranges[it].minGid }

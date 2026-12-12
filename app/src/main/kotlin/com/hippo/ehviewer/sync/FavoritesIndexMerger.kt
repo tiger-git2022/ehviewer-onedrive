@@ -165,10 +165,13 @@ object FavoritesIndexMerger {
      * [CloudFavorites.defaultTitles].
      */
     fun withJapaneseTitles(cloud: CloudFavorites, titles: Map<Long, String>, defaults: Map<Long, String> = emptyMap()): CloudFavorites {
-        val added = titles.filter { (gid, title) -> cloud.japaneseTitles[gid] != title }
-        val addedDefaults = defaults.filter { (gid, title) -> cloud.defaultTitles[gid] != title }
+        val added = if (titles.isEmpty()) emptyMap() else titles.filter { (gid, title) -> cloud.japaneseTitles[gid] != title }
+        val addedDefaults = if (defaults.isEmpty()) emptyMap() else defaults.filter { (gid, title) -> cloud.defaultTitles[gid] != title }
         if (added.isEmpty() && addedDefaults.isEmpty()) return cloud
-        return cloud.copy(japaneseTitles = cloud.japaneseTitles + added, defaultTitles = cloud.defaultTitles + addedDefaults)
+        return cloud.copy(
+            japaneseTitles = if (added.isEmpty()) cloud.japaneseTitles else cloud.japaneseTitles + added,
+            defaultTitles = if (addedDefaults.isEmpty()) cloud.defaultTitles else cloud.defaultTitles + addedDefaults,
+        )
     }
 
     /**
@@ -184,6 +187,67 @@ object FavoritesIndexMerger {
     ): List<IndexedGallery> {
         val missing = index.galleries.filter { it.titleJpn == null || defaultTitles != null && !it.local && it.gid !in defaultTitles }
         val (local, cloud) = missing.partition { it.local || it.slot !in 0 until CLOUD_SLOT_COUNT }
+        return orderMissingJapaneseTitles(local, cloud, limit, fromEnd)
+    }
+
+    /**
+     * Fork: same result as `missingJapaneseTitles(buildIndex(local, cloud, ...), limit, cloud.defaultTitles, fromEnd)`,
+     * without materializing a full 100k-entry [FavoritesIndex] copy when most titles are already known.
+     */
+    fun missingJapaneseTitles(
+        local: List<IndexedGallery>,
+        cloud: CloudFavorites,
+        limit: Int,
+        fromEnd: Boolean = false,
+    ): List<IndexedGallery> {
+        if (limit <= 0) return emptyList()
+        val localGids = HashSet<Long>(local.size * 2)
+        val localCandidates = ArrayList<IndexedGallery>()
+        local.forEach { gallery ->
+            if (!localGids.add(gallery.gid)) return@forEach
+            if (gallery.titleJpn == null) localCandidates += gallery
+        }
+        val cloudByGid = if (localCandidates.isEmpty()) {
+            emptyMap()
+        } else {
+            val wanted = localCandidates.mapTo(HashSet(localCandidates.size * 2)) { it.gid }
+            HashMap<Long, IndexedGallery>(wanted.size * 2).apply {
+                cloud.galleries.forEach { if (it.gid in wanted) put(it.gid, it) }
+            }
+        }
+        val missingLocal = ArrayList<IndexedGallery>()
+        localCandidates.forEach { gallery ->
+            val inCloud = cloudByGid[gallery.gid]
+            val merged = inCloud?.updatedWith(gallery)?.copy(slot = inCloud.slot) ?: gallery.copy(slot = NO_CLOUD_SLOT)
+            val resolved = merged.copy(local = true).withTitles(cloud)
+            if (resolved.titleJpn == null) missingLocal += resolved
+        }
+        if (missingLocal.size >= limit) return missingLocal.take(limit)
+        val missingCloud = ArrayList<IndexedGallery>()
+        cloud.galleries.forEach { gallery ->
+            if (gallery.gid in localGids) return@forEach
+            val hasDefault = gallery.gid in cloud.defaultTitles
+            if (hasDefault && (gallery.titleJpn != null || gallery.gid in cloud.japaneseTitles)) return@forEach
+            val resolved = gallery.copy(local = false).withTitles(cloud)
+            if (resolved.titleJpn == null || !hasDefault) {
+                if (resolved.slot in 0 until CLOUD_SLOT_COUNT) {
+                    missingCloud += resolved
+                } else {
+                    missingLocal += resolved
+                }
+            }
+        }
+        return orderMissingJapaneseTitles(missingLocal, missingCloud, limit, fromEnd)
+    }
+
+    private fun orderMissingJapaneseTitles(
+        local: List<IndexedGallery>,
+        cloud: List<IndexedGallery>,
+        limit: Int,
+        fromEnd: Boolean,
+    ): List<IndexedGallery> {
+        if (local.size >= limit) return local.take(limit)
+        if (cloud.isEmpty()) return local
         val bySlot = cloud.groupBy { it.slot }.values.map { it.iterator() }
         val interleaved = sequence {
             while (bySlot.any { it.hasNext() }) bySlot.forEach { if (it.hasNext()) yield(it.next()) }
@@ -210,7 +274,11 @@ object FavoritesIndexMerger {
             if (jpn != null && gallery.gid !in cloud.japaneseTitles) titles[gallery.gid] = jpn
             if (gallery.titlesLookedUp && gallery.gid !in cloud.defaultTitles) defaults[gallery.gid] = gallery.title.orEmpty()
         }
-        return withJapaneseTitles(cloud, titles, defaults)
+        if (titles.isEmpty() && defaults.isEmpty()) return cloud
+        return cloud.copy(
+            japaneseTitles = if (titles.isEmpty()) cloud.japaneseTitles else cloud.japaneseTitles + titles,
+            defaultTitles = if (defaults.isEmpty()) cloud.defaultTitles else cloud.defaultTitles + defaults,
+        )
     }
 
     /**
@@ -229,14 +297,25 @@ object FavoritesIndexMerger {
         if (remote.cloudUpdatedAt <= cloud.updatedAt) return cloud
         // Another E-Hentai account, or none
         if (remote.ehUserKey == null || remote.ehUserKey != cloud.userKey) return cloud
-        val old = cloud.galleries.associateBy { it.gid }
+        // Fork: single index map gives both position and old gallery, halving peak memory on 100k+ favorites
+        val oldIndex = HashMap<Long, Int>(cloud.galleries.size * 2)
+        cloud.galleries.forEachIndexed { i, gallery -> oldIndex[gallery.gid] = i }
         // Fork: the shards list galleries by gid. Known ones keep their place in the list, new ones follow, the
         // newest galleries first, as new favorites are added at the end
-        val position = cloud.galleries.withIndex().associate { (i, gallery) -> gallery.gid to i }
-        val galleries = remote.galleries.filter { it.slot in 0 until CLOUD_SLOT_COUNT }.map { new ->
-            val gallery = new.copy(local = false)
-            old[gallery.gid]?.updatedWith(gallery) ?: gallery
-        }.sortedWith(compareBy({ position[it.gid] ?: Int.MAX_VALUE }, { -it.gid }))
+        val galleries = ArrayList<IndexedGallery>(remote.galleries.size)
+        var mergedTitles: HashMap<Long, String>? = null
+        remote.galleries.forEach { new ->
+            val jpn = new.titleJpn
+            if (jpn != null && cloud.japaneseTitles[new.gid] != jpn) {
+                (mergedTitles ?: HashMap(cloud.japaneseTitles).also { mergedTitles = it })[new.gid] = jpn
+            }
+            if (new.slot in 0 until CLOUD_SLOT_COUNT) {
+                val gallery = new.copy(local = false)
+                val prev = oldIndex[gallery.gid]?.let { cloud.galleries[it] }
+                galleries += prev?.updatedWith(gallery) ?: gallery
+            }
+        }
+        galleries.sortWith(compareBy({ oldIndex[it.gid] ?: Int.MAX_VALUE }, { -it.gid }))
         return CloudFavorites(
             userKey = cloud.userKey,
             updatedAt = remote.cloudUpdatedAt,
@@ -246,38 +325,46 @@ object FavoritesIndexMerger {
             fullReadCount = cloud.fullReadCount,
             slotNames = remote.slotNames.takeIf { it.size == CLOUD_SLOT_COUNT } ?: cloud.slotNames,
             galleries = galleries,
-            japaneseTitles = cloud.japaneseTitles + remoteTitles(remote),
+            japaneseTitles = mergedTitles ?: cloud.japaneseTitles,
             defaultTitles = cloud.defaultTitles,
             pandaTitles = cloud.pandaTitles,
         )
     }
 
-    private fun remoteTitles(remote: FavoritesIndex) = remote.galleries.mapNotNull { gallery -> gallery.titleJpn?.let { gallery.gid to it } }.toMap()
+    private fun IndexedGallery.withTitles(cloud: CloudFavorites): IndexedGallery {
+        val withJpn = if (titleJpn.isNullOrEmpty()) copy(titleJpn = cloud.japaneseTitles[gid] ?: titleJpn) else this
+        val default = cloud.defaultTitles[gid] ?: return withJpn
+        if (default.isNotEmpty()) return withDefaultTitle(withJpn, default).copy(titlesLookedUp = true)
+        // None from the API (removed galleries, a few): the one of its archived raw copy, if found. The empty
+        // Japanese title only says the API had nothing, the list title stays as the Japanese one
+        val panda = cloud.pandaTitles[gid]?.takeIf { it.isNotEmpty() } ?: return withJpn
+        return withDefaultTitle(withJpn.copy(titleJpn = withJpn.titleJpn?.ifEmpty { null }), panda)
+    }
 
     /**
      * One entry per gallery: the local favorites, then the cloud favorites that are not local ones. Japanese titles
      * come from the gallery or from the titles looked up; titles of galleries no longer listed are dropped.
      */
     fun buildIndex(local: List<IndexedGallery>, cloud: CloudFavorites, deviceId: String, deviceName: String, now: Long): FavoritesIndex {
-        fun IndexedGallery.withTitles(): IndexedGallery {
-            val withJpn = if (titleJpn.isNullOrEmpty()) copy(titleJpn = cloud.japaneseTitles[gid] ?: titleJpn) else this
-            val default = cloud.defaultTitles[gid] ?: return withJpn
-            if (default.isNotEmpty()) return withDefaultTitle(withJpn, default).copy(titlesLookedUp = true)
-            // None from the API (removed galleries, a few): the one of its archived raw copy, if found. The empty
-            // Japanese title only says the API had nothing, the list title stays as the Japanese one
-            val panda = cloud.pandaTitles[gid]?.takeIf { it.isNotEmpty() } ?: return withJpn
-            return withDefaultTitle(withJpn.copy(titleJpn = withJpn.titleJpn?.ifEmpty { null }), panda)
-        }
-        val cloudByGid = cloud.galleries.associateBy { it.gid }
+        // Fork: only index cloud galleries that overlap with local favorites instead of allocating a 100k map
         val localGids = HashSet<Long>(local.size * 2)
-        val galleries = ArrayList<IndexedGallery>(local.size + cloud.galleries.size).apply {
+        local.forEach { localGids += it.gid }
+        val cloudByGid = if (localGids.isEmpty()) {
+            emptyMap()
+        } else {
+            HashMap<Long, IndexedGallery>(minOf(localGids.size, cloud.galleries.size) * 2).apply {
+                cloud.galleries.forEach { if (it.gid in localGids) put(it.gid, it) }
+            }
+        }
+        val seenLocal = HashSet<Long>(localGids.size * 2)
+        val galleries = ArrayList<IndexedGallery>(localGids.size + cloud.galleries.size).apply {
             local.forEach { gallery ->
-                if (!localGids.add(gallery.gid)) return@forEach
+                if (!seenLocal.add(gallery.gid)) return@forEach
                 val inCloud = cloudByGid[gallery.gid]
                 val merged = inCloud?.updatedWith(gallery)?.copy(slot = inCloud.slot) ?: gallery.copy(slot = NO_CLOUD_SLOT)
-                add(merged.copy(local = true).withTitles())
+                add(merged.copy(local = true).withTitles(cloud))
             }
-            cloud.galleries.forEach { if (it.gid !in localGids) add(it.copy(local = false).withTitles()) }
+            cloud.galleries.forEach { if (it.gid !in seenLocal) add(it.copy(local = false).withTitles(cloud)) }
         }
         return FavoritesIndex(
             updatedAt = now,
@@ -293,19 +380,60 @@ object FavoritesIndexMerger {
 
     /** Drops the looked up titles of galleries the index no longer lists. */
     fun pruneTitles(cloud: CloudFavorites, index: FavoritesIndex): CloudFavorites {
-        val gids = index.galleries.mapTo(HashSet()) { it.gid }
-        val kept = cloud.japaneseTitles.filterKeys { it in gids }
-        val keptDefaults = cloud.defaultTitles.filterKeys { it in gids }
-        val keptPanda = cloud.pandaTitles.filterKeys { it in gids }
-        if (kept.size == cloud.japaneseTitles.size && keptDefaults.size == cloud.defaultTitles.size && keptPanda.size == cloud.pandaTitles.size) {
-            return cloud
+        if (cloud.japaneseTitles.isEmpty() && cloud.defaultTitles.isEmpty() && cloud.pandaTitles.isEmpty()) return cloud
+        return pruneTitles(cloud, index.galleries.mapTo(HashSet(index.galleries.size * 2)) { it.gid })
+    }
+
+    /** Fork: drops looked up titles whose gid is not in [keepGids], with a zero-allocation fast path when nothing is stale. */
+    fun pruneTitles(cloud: CloudFavorites, keepGids: Set<Long>): CloudFavorites {
+        val jpnClean = cloud.japaneseTitles.keys.all { it in keepGids }
+        val defaultClean = cloud.defaultTitles.keys.all { it in keepGids }
+        val pandaClean = cloud.pandaTitles.keys.all { it in keepGids }
+        if (jpnClean && defaultClean && pandaClean) return cloud
+        return cloud.copy(
+            japaneseTitles = if (jpnClean) cloud.japaneseTitles else cloud.japaneseTitles.filterKeys { it in keepGids },
+            defaultTitles = if (defaultClean) cloud.defaultTitles else cloud.defaultTitles.filterKeys { it in keepGids },
+            pandaTitles = if (pandaClean) cloud.pandaTitles else cloud.pandaTitles.filterKeys { it in keepGids },
+        )
+    }
+
+    /** Fork: gids the API had no titles for and panda.chaika.moe was not asked about yet. */
+    fun pendingPandaGids(cloud: CloudFavorites): Set<Long> {
+        val gids = HashSet<Long>()
+        cloud.defaultTitles.forEach { (gid, title) ->
+            if (title.isEmpty() && gid !in cloud.pandaTitles) gids += gid
         }
-        return cloud.copy(japaneseTitles = kept, defaultTitles = keptDefaults, pandaTitles = keptPanda)
+        return gids
     }
 
     /** Galleries of [index] the API had no titles for and panda.chaika.moe was not asked about yet. */
     fun missingPandaTitles(index: FavoritesIndex, cloud: CloudFavorites): List<IndexedGallery> = index.galleries.filter {
         cloud.defaultTitles[it.gid] == "" && it.gid !in cloud.pandaTitles && !pandaQuery(it).isNullOrEmpty()
+    }
+
+    /**
+     * Fork: same result as `missingPandaTitles(buildIndex(local, cloud, ...), cloud)` without building the full index.
+     * Callers can check [pendingPandaGids] first to skip reading local favorites from the database altogether.
+     */
+    fun missingPandaTitles(local: List<IndexedGallery>, cloud: CloudFavorites, candidates: Set<Long> = pendingPandaGids(cloud)): List<IndexedGallery> {
+        if (candidates.isEmpty()) return emptyList()
+        val cloudCandidates = HashMap<Long, IndexedGallery>(candidates.size * 2)
+        cloud.galleries.forEach { if (it.gid in candidates) cloudCandidates[it.gid] = it }
+        val seenLocal = HashSet<Long>()
+        val result = ArrayList<IndexedGallery>()
+        local.forEach { gallery ->
+            if (gallery.gid !in candidates || !seenLocal.add(gallery.gid)) return@forEach
+            val inCloud = cloudCandidates[gallery.gid]
+            val merged = inCloud?.updatedWith(gallery)?.copy(slot = inCloud.slot) ?: gallery.copy(slot = NO_CLOUD_SLOT)
+            val resolved = merged.copy(local = true).withTitles(cloud)
+            if (!pandaQuery(resolved).isNullOrEmpty()) result += resolved
+        }
+        cloud.galleries.forEach { gallery ->
+            if (gallery.gid !in candidates || gallery.gid in seenLocal) return@forEach
+            val resolved = gallery.copy(local = false).withTitles(cloud)
+            if (!pandaQuery(resolved).isNullOrEmpty()) result += resolved
+        }
+        return result
     }
 
     /** The core of the Japanese title of [gallery] to search panda.chaika.moe with, its bracket groups removed. */

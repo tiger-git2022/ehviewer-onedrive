@@ -379,12 +379,17 @@ object OneDriveSync {
                 when (event) {
                     Lifecycle.Event.ON_START -> {
                         inForeground = true
-                        // Started now, the cloud favorites work runs in the foreground with its notification
-                        scope.launch { runCatching { resumeWaitingCloudFavoritesWork(appCtx) }.onFailure { logcat(TAG, it) } }
                         if (!launchSyncDone) {
                             launchSyncDone = true
-                            scope.launch { syncOnLaunch() }
+                            // Fork: finish launch sync before resuming waiting CloudFavoritesWork so both do not
+                            // compete for heap and mutex simultaneously right at startup
+                            scope.launch {
+                                syncOnLaunch()
+                                runCatching { resumeWaitingCloudFavoritesWork(appCtx) }.onFailure { logcat(TAG, it) }
+                            }
                         } else {
+                            // Started now, the cloud favorites work runs in the foreground with its notification
+                            scope.launch { runCatching { resumeWaitingCloudFavoritesWork(appCtx) }.onFailure { logcat(TAG, it) } }
                             resumePendingChanges()
                             // Fork: if the launch sync failed (e.g. bad proxy node) or the last sync failed while
                             // auto-download is on, retry when returning to the foreground so 「待下载」 arrives
@@ -756,7 +761,7 @@ object OneDriveSync {
                 mutex.withLock {
                     val account = OneDriveClient.currentAccount() ?: throw OneDriveAuthException(appCtx.getString(R.string.onedrive_sync_not_signed_in))
                     updateAccount(account)
-                    FavoritesIndexSync.sync(ensureDeviceId(), deviceName)
+                    FavoritesIndexSync.sync(ensureDeviceId(), deviceName, reportToWork = true)
                 }
             }
             null

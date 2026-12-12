@@ -374,4 +374,49 @@ class FavoritesIndexMergerTest {
         assertEquals(2, resumed.slot)
         assertEquals(emptyList(), resumed.galleries)
     }
+
+    @Test
+    fun lightweightMissingTitleQueriesMatchFullIndex() {
+        val cloud = CloudFavorites(
+            slotNames = names,
+            galleries = listOf(
+                gallery(1, slot = 0, title = "c1", titleJpn = null),
+                gallery(2, slot = 0, title = "c2", titleJpn = "二"),
+                gallery(3, slot = 1, title = "c3", titleJpn = null),
+                gallery(4, slot = 2, title = "[Circle] Removed Title Work", titleJpn = ""),
+                gallery(5, slot = 2, title = "c5", titleJpn = "五"),
+                gallery(6, slot = 1, title = "c6", titleJpn = null),
+            ),
+            japaneseTitles = mapOf(1L to "一", 4L to "", 6L to "六", 7L to "七"),
+            defaultTitles = mapOf(1L to "d1", 4L to "", 5L to "d5", 6L to "d6"),
+            pandaTitles = emptyMap(),
+        )
+        val local = listOf(
+            gallery(7, title = "l7", titleJpn = null),
+            gallery(8, title = "l8", titleJpn = null),
+            gallery(8, title = "l8-dup", titleJpn = "八"),
+            gallery(2, title = "l2", titleJpn = null), // overlaps cloud gid 2 which has titleJpn = "二"
+            gallery(9, title = "l9", titleJpn = "九"),
+        )
+        val fullIndex = FavoritesIndexMerger.buildIndex(local, cloud, "dev", "Phone", now = 1)
+        for (fromEnd in listOf(false, true)) {
+            for (limit in listOf(0, 1, 2, 10)) {
+                assertEquals(
+                    FavoritesIndexMerger.missingJapaneseTitles(fullIndex, limit, cloud.defaultTitles, fromEnd),
+                    FavoritesIndexMerger.missingJapaneseTitles(local, cloud, limit, fromEnd),
+                    "Mismatch for fromEnd=$fromEnd limit=$limit",
+                )
+            }
+        }
+        assertEquals(
+            FavoritesIndexMerger.missingPandaTitles(fullIndex, cloud),
+            FavoritesIndexMerger.missingPandaTitles(local, cloud),
+        )
+        // Zero-allocation fast path on pruneTitles when nothing is stale
+        val allGids = fullIndex.galleries.mapTo(HashSet()) { it.gid }
+        assertSame(cloud, FavoritesIndexMerger.pruneTitles(cloud, allGids))
+        val pruned = FavoritesIndexMerger.pruneTitles(cloud, setOf(1L, 4L))
+        assertEquals(setOf(1L, 4L), pruned.japaneseTitles.keys)
+        assertEquals(setOf(1L, 4L), pruned.defaultTitles.keys)
+    }
 }
