@@ -51,6 +51,7 @@ import com.hippo.ehviewer.ui.main.NavigationIcon
 import com.hippo.ehviewer.ui.showRestartDialog
 import com.hippo.ehviewer.util.AdsPlaceholderFile
 import com.hippo.ehviewer.util.AppConfig
+import com.hippo.ehviewer.util.AppLogBuffer
 import com.hippo.ehviewer.util.CrashHandler
 import com.hippo.ehviewer.util.MemoryReport
 import com.hippo.ehviewer.util.ReadableTime
@@ -90,10 +91,20 @@ private fun dumplog(uri: Uri): Unit = with(ctx) {
             }
             val logcatEntry = ZipEntry("logcat-" + ReadableTime.getFilenamableTime() + ".txt")
             zipOs.putNextEntry(logcatEntry)
-            CrashHandler.collectInfo(zipOs.writer())
+            val writer = zipOs.writer()
+            CrashHandler.collectInfo(writer)
             // Fork: the memory and why the app closed the last times, see MemoryReport
-            MemoryReport.write(zipOs.writer())
-            Runtime.getRuntime().exec("logcat -d").inputStream.use { it.copyTo(zipOs) }
+            MemoryReport.write(writer)
+            // Fork: in-process ring log so exports still contain sync/error traces when Android blocks `logcat -d`
+            AppLogBuffer.write(writer)
+            writer.write("======== System Logcat ========\n")
+            writer.flush()
+            runCatching {
+                Runtime.getRuntime().exec(arrayOf("logcat", "-d", "-v", "threadtime")).inputStream.use { it.copyTo(zipOs) }
+            }.onFailure {
+                writer.write("logcat -d failed: $it\n")
+                writer.flush()
+            }
         }
     }
 }

@@ -73,6 +73,7 @@ import com.hippo.ehviewer.ui.keepNoMediaFileStatus
 import com.hippo.ehviewer.ui.screen.detailCache
 import com.hippo.ehviewer.ui.tools.dataStateFlow
 import com.hippo.ehviewer.util.AppConfig
+import com.hippo.ehviewer.util.AppLogBuffer
 import com.hippo.ehviewer.util.CrashHandler
 import com.hippo.ehviewer.util.FavouriteStatusRouter
 import com.hippo.ehviewer.util.FileUtils
@@ -103,6 +104,8 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
                 }
             }
             LogcatLogger.loggers += AndroidLogcatLogger(LogPriority.VERBOSE)
+            // Fork: keep a bounded in-process ring log for "Dump logcat" on devices where `logcat -d` is empty
+            LogcatLogger.loggers += AppLogBuffer
             Settings.saveCrashLog.valueFlow().collect {
                 if (it) {
                     LogcatLogger.install()
