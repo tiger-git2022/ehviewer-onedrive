@@ -8,11 +8,15 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.SyncProblem
@@ -23,11 +27,14 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.onSizeChanged
@@ -35,6 +42,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import java.util.Date
 import com.ehviewer.core.i18n.R
@@ -42,6 +51,8 @@ import com.ehviewer.core.ui.component.FloatingGlass
 import com.ehviewer.core.ui.component.floatingGlass
 import com.ehviewer.core.util.launch
 import com.hippo.ehviewer.collectAsState
+import com.hippo.ehviewer.sync.AutoDownload
+import com.hippo.ehviewer.sync.AutoDownloadIssue
 import com.hippo.ehviewer.sync.CloudFavoritesWorkInfo
 import com.hippo.ehviewer.sync.FavoritesIndexSync
 import com.hippo.ehviewer.sync.OneDriveClient
@@ -191,6 +202,7 @@ fun OneDriveSyncProgressBanner(onHeightChanged: (Int) -> Unit, modifier: Modifie
     val context = LocalContext.current
     val queued = export && workInfo.active
     val shown = OneDriveClient.isSupported && account != null && enabled && (syncing || working || queued)
+    val autoDownloadIssue by AutoDownload.issue.collectAsState()
     // A sync and the work at once: the sync is short, it shows first
     // Fork: the numbers on the right stay whole on a narrow screen, see SyncProgressLineText
     val text = when {
@@ -212,36 +224,109 @@ fun OneDriveSyncProgressBanner(onHeightChanged: (Int) -> Unit, modifier: Modifie
     // Keeps the last text while it hides
     val last = remember { arrayOfNulls<Pair<SyncProgressLine, Float?>>(1) }
     if (shown) last[0] = text to fraction
+    val lastIssue = remember { arrayOfNulls<AutoDownloadIssue>(1) }
+    if (autoDownloadIssue != null) lastIssue[0] = autoDownloadIssue
     // Fork: the height is measured around the animation, not on it: hidden, AnimatedVisibility lays out nothing at all,
     // so its own size was never reported as 0 and the list kept the room of the last bar, an empty gap below the search
     // bar. Leaving the screen it is 0 too
     DisposableEffect(Unit) { onDispose { onHeightChanged(0) } }
     Box(modifier = modifier.onSizeChanged { onHeightChanged(it.height) }) {
-        AnimatedVisibility(
-            visible = shown,
-            modifier = Modifier.fillMaxWidth(),
-            enter = expandVertically() + fadeIn(),
-            exit = shrinkVertically() + fadeOut(),
-        ) {
-            val (shownText, shownFraction) = last[0] ?: return@AnimatedVisibility
-            val shape = MaterialTheme.shapes.large
-            val color = MaterialTheme.colorScheme.surfaceContainerHigh
-            // Fork: liquid glass when the search bar is, see LiquidGlass.kt
-            Surface(
-                shape = shape,
-                color = if (glass != null) Color.Transparent else color,
-                modifier = Modifier.padding(top = 4.dp, bottom = 8.dp).floatingGlass(glass, shape, color.copy(alpha = GLASS_BAR_TINT)),
+        Column(modifier = Modifier.fillMaxWidth()) {
+            AnimatedVisibility(
+                visible = shown,
+                modifier = Modifier.fillMaxWidth(),
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
             ) {
-                Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
-                    SyncProgressLineText(
-                        line = shownText,
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.fillMaxWidth(),
-                    )
-                    // Waiting to go on: no bar, nothing moves
-                    if (syncing || working) {
-                        SyncLinearProgress(fraction = shownFraction, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+                val (shownText, shownFraction) = last[0] ?: return@AnimatedVisibility
+                val shape = MaterialTheme.shapes.large
+                val color = MaterialTheme.colorScheme.surfaceContainerHigh
+                // Fork: liquid glass when the search bar is, see LiquidGlass.kt
+                Surface(
+                    shape = shape,
+                    color = if (glass != null) Color.Transparent else color,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 8.dp).floatingGlass(glass, shape, color.copy(alpha = GLASS_BAR_TINT)),
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 8.dp)) {
+                        SyncProgressLineText(
+                            line = shownText,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                        // Waiting to go on: no bar, nothing moves
+                        if (syncing || working) {
+                            SyncLinearProgress(fraction = shownFraction, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+                        }
+                    }
+                }
+            }
+            AnimatedVisibility(
+                visible = autoDownloadIssue != null,
+                modifier = Modifier.fillMaxWidth(),
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut(),
+            ) {
+                val shownIssue = lastIssue[0] ?: return@AnimatedVisibility
+                val shape = MaterialTheme.shapes.large
+                val color = MaterialTheme.colorScheme.errorContainer
+                val contentColor = MaterialTheme.colorScheme.onErrorContainer
+                Surface(
+                    shape = shape,
+                    color = if (glass != null) Color.Transparent else color,
+                    modifier = Modifier.padding(top = 4.dp, bottom = 8.dp).floatingGlass(glass, shape, color.copy(alpha = 0.82f)),
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.ErrorOutline,
+                            contentDescription = null,
+                            tint = contentColor,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Column(modifier = Modifier.weight(1f).padding(start = 10.dp, end = 4.dp)) {
+                            Text(
+                                text = stringResource(
+                                    id = R.string.onedrive_sync_auto_download_failed_title,
+                                    stringResource(id = shownIssue.stage.labelRes),
+                                ),
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = contentColor,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                            Text(
+                                text = shownIssue.message,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = contentColor,
+                                maxLines = 3,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(
+                            onClick = { AutoDownload.retryNow() },
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                        ) {
+                            Text(
+                                text = stringResource(id = R.string.onedrive_sync_auto_download_retry),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = contentColor,
+                            )
+                        }
+                        IconButton(
+                            onClick = { AutoDownload.dismissIssue() },
+                            modifier = Modifier.size(32.dp),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = stringResource(id = android.R.string.cancel),
+                                tint = contentColor,
+                                modifier = Modifier.size(18.dp),
+                            )
+                        }
                     }
                 }
             }

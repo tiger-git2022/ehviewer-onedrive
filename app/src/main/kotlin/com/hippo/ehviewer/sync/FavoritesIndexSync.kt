@@ -11,6 +11,7 @@ import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.data.FavListUrlBuilder
 import com.hippo.ehviewer.client.exception.NoHitsFoundException
+import com.hippo.ehviewer.client.exception.NotLoggedInException
 import com.hippo.ehviewer.client.parser.FavParserResult
 import java.io.File
 import java.io.IOException
@@ -748,26 +749,51 @@ object FavoritesIndexSync {
         Settings.favCloudCount = result.countArray.sum()
     }
 
+    private suspend fun fetchFavoritesPageWithRetry(url: String): FavParserResult = try {
+        EhEngine.getFavoritesPage(url)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        if (!AutoDownloadRetry.isRetryableTransientError(e)) throw e
+        delay(AutoDownloadRetry.TRANSIENT_RETRY_DELAY_MS)
+        EhEngine.getFavoritesPage(url)
+    }
+
     /**
      * One page request when nothing changed, at most once an hour: the counts of E-Hentai against the known list.
      * Favorites added on the website are taken from the newest pages of "all"; slots whose counts still differ
      * (favorites removed or moved there, or the list was never read) are left to [CloudFavoritesWork].
      */
-    private suspend fun checkCloudFavorites() = checkMutex.withLock { checkCloudFavoritesLocked() }
+    private suspend fun checkCloudFavorites(force: Boolean = false) = checkMutex.withLock { checkCloudFavoritesLocked(force) }
 
-    private suspend fun checkCloudFavoritesLocked() {
+    private suspend fun checkCloudFavoritesLocked(force: Boolean = false) {
         val user = userKey()
         if (hasUnfinishedRefresh(user)) {
             enqueueCloudFavoritesWork(appCtx)
+            // Fork: while an unfinished refresh waits (e.g. Wi-Fi only, IP-ban cooldown, or failed earlier), still
+            // check page 1 of "all" for newly added favorites so auto-download does not stall behind the background work
+            if (AutoDownload.isOn && !working.value) {
+                val elapsed = SystemClock.elapsedRealtime()
+                if (force || lastCheck == 0L || lastCheckUser != user || elapsed - lastCheck >= AUTO_DOWNLOAD_CHECK_INTERVAL_MILLIS) {
+                    val page = fetchFavoritesPageWithRetry(FavListUrlBuilder().build())
+                    if (userKey() != user) return
+                    lastCheck = elapsed
+                    lastCheckUser = user
+                    clearIpBanIfSet()
+                    updateSettings(page)
+                    update(user, userEdit = false, transform = pageUpdate(FavListUrlBuilder.FAV_CAT_ALL, page))
+                }
+            }
             return
         }
         val elapsed = SystemClock.elapsedRealtime()
         val interval = if (AutoDownload.isOn) AUTO_DOWNLOAD_CHECK_INTERVAL_MILLIS else CHECK_INTERVAL_MILLIS
-        if (lastCheck != 0L && lastCheckUser == user && elapsed - lastCheck < interval) return
-        var page = EhEngine.getFavoritesPage(FavListUrlBuilder().build())
+        if (!force && lastCheck != 0L && lastCheckUser == user && elapsed - lastCheck < interval) return
+        var page = fetchFavoritesPageWithRetry(FavListUrlBuilder().build())
         if (userKey() != user) return
         lastCheck = elapsed
         lastCheckUser = user
+        clearIpBanIfSet()
         updateSettings(page)
         val counts = page.countArray
         var pageCount = 1
@@ -786,7 +812,7 @@ object FavoritesIndexSync {
                 return
             }
             delay(PAGE_INTERVAL_MILLIS)
-            page = EhEngine.getFavoritesPage(FavListUrlBuilder().apply { setIndex(cursor, isNext = true) }.build())
+            page = fetchFavoritesPageWithRetry(FavListUrlBuilder().apply { setIndex(cursor, isNext = true) }.build())
             if (userKey() != user) return
             pageCount++
         }
@@ -797,10 +823,22 @@ object FavoritesIndexSync {
      * waiting for a sync, and every sync looks too: they used to be found only by the check of a sync (at most once an
      * hour) or by opening their slot. A change found schedules a sync of the index like any other.
      */
-    suspend fun checkForAutoDownload() {
-        if (!Settings.hasSignedIn.value || !AutoDownload.isOn) return
+    suspend fun checkForAutoDownload(force: Boolean = false) {
+        if (!AutoDownload.isOn) return
+        if (!Settings.hasSignedIn.value) {
+            AutoDownload.reportIssue(AutoDownloadIssueStage.CHECK_FAVORITES, NotLoggedInException())
+            return
+        }
         val before = current()
-        runEhStep { checkCloudFavorites() }
+        try {
+            checkCloudFavorites(force)
+            AutoDownload.clearIssue(AutoDownloadIssueStage.CHECK_FAVORITES)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            logcat(TAG, e)
+            AutoDownload.reportIssue(AutoDownloadIssueStage.CHECK_FAVORITES, e)
+        }
         if (current() != before && enabled) OneDriveSync.scheduleFavoritesIndexSync()
         // Fork: what failed before (no network) is tried again, even when the list did not change since
         AutoDownload.retry()
@@ -816,7 +854,15 @@ object FavoritesIndexSync {
         if (ehCheckJob?.isActive == true) return
         ehCheckJob = scope.launch {
             val version = OneDriveSync.favoritesIndexVersion()
-            runEhStep { checkCloudFavorites() }
+            try {
+                checkCloudFavorites()
+                if (AutoDownload.isOn) AutoDownload.clearIssue(AutoDownloadIssueStage.CHECK_FAVORITES)
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Throwable) {
+                logcat(TAG, e)
+                if (AutoDownload.isOn) AutoDownload.reportIssue(AutoDownloadIssueStage.CHECK_FAVORITES, e)
+            }
             // Fork: what auto download could not do before is tried again with every sync
             AutoDownload.retry()
             runEhStep {

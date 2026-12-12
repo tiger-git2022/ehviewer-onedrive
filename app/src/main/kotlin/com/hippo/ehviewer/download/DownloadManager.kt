@@ -46,6 +46,7 @@ import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.EhUrl
+import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.exception.FatalException
 import com.hippo.ehviewer.client.exception.GalleryUnavailableException
 import com.hippo.ehviewer.restore.PandaChaikaDownload
@@ -107,6 +108,10 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
 
     // Fork: the download of a gallery restored from PandaChika, in place of a spider, see startPandaChaikaDownload
     private var mCurrentPanda: Job? = null
+
+    // Fork: last page failure reason of mCurrentTask, forwarded to AutoDownload when an auto-downloaded gallery fails
+    @Volatile
+    private var mCurrentTaskLastError: String? = null
 
     private val mutableNotifyFlow = MutableSharedFlow<DownloadInfo>(extraBufferCapacity = 1)
     val notifyFlow = mutableNotifyFlow.asSharedFlow()
@@ -177,6 +182,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
 
     // Fork: out of ensureDownload, also for a gallery that turns out to be on E-Hentai, see startPandaChaikaDownload
     private suspend fun startSpider(info: DownloadInfo) {
+        mCurrentTaskLastError = null
         with(info) {
             state = DownloadInfo.STATE_DOWNLOAD
             speed = -1
@@ -205,6 +211,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
      * asked first: one found by a search may still be there, hidden from the search by the filters of the account.
      */
     private suspend fun startPandaChaikaDownload(info: DownloadInfo) {
+        mCurrentTaskLastError = null
         val pages = info.pages.coerceAtLeast(1)
         with(info) {
             state = DownloadInfo.STATE_DOWNLOAD
@@ -266,6 +273,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
      * startPandaChaikaDownload.
      */
     private suspend fun startWnacgDownload(info: DownloadInfo) {
+        mCurrentTaskLastError = null
         with(info) {
             state = DownloadInfo.STATE_DOWNLOAD
             speed = -1
@@ -499,22 +507,30 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     }
 
     suspend fun stopAllDownload() {
-        mutex.withLock {
-            // Stop all in wait list
-            for (info in mWaitList) {
-                info.state = DownloadInfo.STATE_NONE
-                // Update in DB
-                EhDB.putDownloadInfo(info)
+        stopAllDownloadReturningGids()
+    }
 
-                // Notify
-                mutableNotifyFlow.emit(info)
-            }
-            mWaitList.clear()
+    private suspend fun stopAllDownloadReturningGids(): List<Long> = mutex.withLock {
+        val stopped = ArrayList<Long>(mWaitList.size + 1)
+        // Stop all in wait list
+        for (info in mWaitList) {
+            stopped += info.gid
+            info.state = DownloadInfo.STATE_NONE
+            // Update in DB
+            EhDB.putDownloadInfo(info)
 
-            // Stop current
-            val info = stopCurrentDownloadInternal()
-            info?.let { mutableNotifyFlow.emit(it) }
+            // Notify
+            mutableNotifyFlow.emit(info)
         }
+        mWaitList.clear()
+
+        // Stop current
+        val info = stopCurrentDownloadInternal()
+        info?.let {
+            stopped += it.gid
+            mutableNotifyFlow.emit(it)
+        }
+        stopped
     }
 
     suspend fun deleteDownload(gid: Long, deleteFiles: Boolean = false) {
@@ -610,6 +626,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         }
         mCurrentTask = null
         mCurrentSpider = null
+        mCurrentTaskLastError = null
         // Fork: and the download from PandaChika
         mCurrentPanda?.cancel()
         mCurrentPanda = null
@@ -799,7 +816,8 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     override fun onFatal(error: FatalException) {
         launch {
             mDownloadListener?.onFatal(error)
-            stopAllDownload()
+            val stoppedGids = stopAllDownloadReturningGids()
+            AutoDownload.onDownloadFatal(stoppedGids, error)
         }
     }
 
@@ -834,6 +852,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         downloaded: Int,
         total: Int,
     ) {
+        if (!error.isNullOrBlank()) mCurrentTaskLastError = error
         launch {
             mSpeedReminder.onDone(index)
             mCurrentTask?.let { info ->
@@ -854,7 +873,9 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
                 SpiderQueen.releaseSpiderQueen(spider, SpiderQueen.MODE_DOWNLOAD)
             }
             mCurrentTask?.let { info ->
+                val lastError = mCurrentTaskLastError
                 mCurrentTask = null
+                mCurrentTaskLastError = null
                 mSpeedReminder.stop()
                 info.finished = finished
                 info.downloaded = downloaded
@@ -864,6 +885,11 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
                 EhDB.putDownloadInfo(info)
                 mDownloadListener?.onFinish(info)
                 mutableNotifyFlow.emit(info)
+                if (failed) {
+                    AutoDownload.onDownloadFailed(info.gid, EhUtils.getSuitableTitle(info), lastError)
+                } else {
+                    AutoDownload.onDownloadSucceeded(info.gid)
+                }
                 ensureDownload()
             } ?: logcat(TAG, LogPriority.ERROR) { "Current task is null, but it should not be" }
         }

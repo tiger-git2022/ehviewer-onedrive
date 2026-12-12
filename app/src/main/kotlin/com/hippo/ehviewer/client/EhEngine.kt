@@ -68,6 +68,7 @@ import com.hippo.ehviewer.util.ReadableTime
 import com.hippo.ehviewer.util.bodyAsUtf8Text
 import com.hippo.ehviewer.util.ensureSuccess
 import com.hippo.ehviewer.wnacg.isWnacg
+import io.ktor.client.plugins.timeout
 import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.HttpStatement
 import io.ktor.client.statement.bodyAsChannel
@@ -287,7 +288,10 @@ object EhEngine {
     suspend fun getFavorites(url: String) = getFavoritesPage(url).apply { galleryInfoList.fillInfo(url) }
 
     /** A favorites page as parsed, without the API lookups [getFavorites] may make for every gallery of it. */
-    suspend fun getFavoritesPage(url: String) = ehRequest(url, EhUrl.referer).fetchUsingAsByteBuffer(FavoritesParser::parse)
+    suspend fun getFavoritesPage(url: String) = ehRequest(url, EhUrl.referer) {
+        // Fork: favorites.php can be slower than normal pages on some proxy nodes, avoid hitting the default 10 s timeout
+        timeout { requestTimeoutMillis = 20_000 }
+    }.fetchUsingAsByteBuffer(FavoritesParser::parse)
 
     suspend fun signIn(username: String, password: String): String {
         val referer = "https://forums.e-hentai.org/index.php?act=Login&CODE=00"

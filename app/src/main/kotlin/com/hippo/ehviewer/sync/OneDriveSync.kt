@@ -121,6 +121,7 @@ object OneDriveSync {
     private const val MAX_WAIT_MILLIS = 5 * 60_000L
     private const val RESULT_TAKEN_TIMEOUT_MILLIS = 1_000L
     private const val CHANGED_AT_PERSIST_INTERVAL = 60_000L
+    private const val LAUNCH_RETRY_COOLDOWN_MILLIS = 15_000L
 
     /** Fork: a shard no manifest lists is deleted once it is this old, see removeOldShards. */
     private val SHARD_GRACE = 1.hours
@@ -343,6 +344,15 @@ object OneDriveSync {
 
     private var launchSyncDone = false
 
+    @Volatile
+    private var launchSyncSucceeded = false
+
+    @Volatile
+    private var lastLaunchSyncAttemptAt = 0L
+
+    /** Fork: whether a sync has succeeded in this process, see [AutoDownload.retryNow]. */
+    internal val hasCompletedLaunchSync: Boolean get() = launchSyncSucceeded
+
     /** Called once from the Application. */
     fun init() {
         if (!OneDriveClient.isSupported) return
@@ -376,6 +386,12 @@ object OneDriveSync {
                             scope.launch { syncOnLaunch() }
                         } else {
                             resumePendingChanges()
+                            // Fork: if the launch sync failed (e.g. bad proxy node) or the last sync failed while
+                            // auto-download is on, retry when returning to the foreground so 「待下载」 arrives
+                            val shouldRetryLaunch = autoSyncAllowed &&
+                                (!launchSyncSucceeded || OneDriveSyncState.lastSyncFailed.value && AutoDownload.hasAnySlot) &&
+                                SystemClock.elapsedRealtime() - lastLaunchSyncAttemptAt >= LAUNCH_RETRY_COOLDOWN_MILLIS
+                            if (shouldRetryLaunch) scope.launch { syncOnLaunch() }
                         }
                         // Fork: new favorites to download are looked for right away, not only by a sync
                         scope.launch { runCatching { FavoritesIndexSync.checkForAutoDownload() }.onFailure { logcat(TAG, it) } }
@@ -403,7 +419,13 @@ object OneDriveSync {
 
     private suspend fun syncOnLaunch() {
         if (!autoSyncAllowed) return
-        if (isNetworkAllowed()) sync(SyncTrigger.LAUNCH) else enqueueOneDriveCatchUpWork(appCtx)
+        lastLaunchSyncAttemptAt = SystemClock.elapsedRealtime()
+        if (isNetworkAllowed()) {
+            sync(SyncTrigger.LAUNCH)
+        } else {
+            enqueueOneDriveCatchUpWork(appCtx)
+            AutoDownload.reportNetworkUnavailableForSync()
+        }
     }
 
     /**
@@ -645,12 +667,17 @@ object OneDriveSync {
             }
         }
         result.onSuccess { report ->
+            launchSyncSucceeded = true
+            AutoDownload.clearIssue(AutoDownloadIssueStage.SYNC_ONEDRIVE)
             OneDriveSyncState.withMutableSnapshot {
                 it[OneDriveSyncState.lastSyncTime] = now()
                 it[OneDriveSyncState.lastSyncFailed] = report.devicesError != null || report.indexError != null
                 it[OneDriveSyncState.lastSyncSummary] = summarize(report)
             }
         }.onFailure { e ->
+            if (AutoDownload.isQueueOn) {
+                AutoDownload.reportIssue(AutoDownloadIssueStage.SYNC_ONEDRIVE, e)
+            }
             OneDriveSyncState.withMutableSnapshot {
                 it[OneDriveSyncState.lastSyncTime] = now()
                 it[OneDriveSyncState.lastSyncFailed] = true
