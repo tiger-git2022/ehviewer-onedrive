@@ -29,33 +29,69 @@ class FavoritesExportCache(private val dir: File, private val json: Json) {
         .toMutableMap()
 
     /**
+     * Fork: records fingerprints of shards downloaded by [FavoritesIndexSync.adoptRemote], so the immediately
+     * following [build] reuses them instead of re-serializing and re-gzipping every shard.
+     */
+    fun saveFingerprints(entries: Map<String, Long>) {
+        if (entries.isEmpty()) return
+        val fingerprints = fingerprints()
+        var changed = false
+        entries.forEach { (hash, fp) ->
+            if (fingerprints[hash] != fp) {
+                fingerprints[hash] = fp
+                changed = true
+            }
+        }
+        if (changed) {
+            GidShards.writeAtomically(fingerprintsFile, json.encodeToString(fingerprintsSerializer, fingerprints))
+        }
+    }
+
+    /**
      * The manifest of [index]: its galleries in the shard ranges of the last manifest (split and merged as needed),
      * writing only the shards whose content is not in a file yet.
+     *
+     * Fork: [sortInPlace] sorts [index.galleries] in place when it is already a disposable [MutableList] to avoid a
+     * second full copy on large collections; [onProgress] reports each shard; [onEachShard] runs before every shard
+     * for cooperative cancellation and yielding; fingerprints are flushed periodically so an interrupted build does
+     * not recompute already-written shards.
      */
-    fun build(index: FavoritesIndex): FavoritesManifest {
+    @Suppress("UNCHECKED_CAST")
+    fun build(
+        index: FavoritesIndex,
+        sortInPlace: Boolean = false,
+        onProgress: (done: Int, total: Int) -> Unit = { _, _ -> },
+        onEachShard: () -> Unit = {},
+    ): FavoritesManifest {
         // Fork: stable sort + in-place dedup avoids a HashSet<Long> and extra list copy on large collections
-        val sorted = ArrayList(index.galleries).apply {
-            sortBy { it.gid }
-            var write = 0
-            for (read in indices) {
-                val item = this[read]
-                if (write == 0 || this[write - 1].gid != item.gid) {
-                    if (write != read) this[write] = item
-                    write++
-                }
-            }
-            if (write < size) subList(write, size).clear()
+        val sorted: MutableList<IndexedGallery> = if (sortInPlace && index.galleries is MutableList<*>) {
+            index.galleries as MutableList<IndexedGallery>
+        } else {
+            ArrayList(index.galleries)
         }
+        sorted.sortBy { it.gid }
+        var write = 0
+        for (read in sorted.indices) {
+            val item = sorted[read]
+            if (write == 0 || sorted[write - 1].gid != item.gid) {
+                if (write != read) sorted[write] = item
+                write++
+            }
+        }
+        if (write < sorted.size) sorted.subList(write, sorted.size).clear()
         val gids = LongArray(sorted.size) { sorted[it].gid }
         val ranges = GidShards.split(gids, manifest()?.shards?.map { it.minGid }.orEmpty())
         val fingerprints = fingerprints()
-        val byFingerprint = fingerprints.entries.associate { (hash, fingerprint) -> fingerprint to hash }
-        val shards = ranges.map { range ->
+        val byFingerprint = HashMap<Long, String>(fingerprints.size * 2)
+        fingerprints.forEach { (hash, fp) -> byFingerprint[fp] = hash }
+        val total = ranges.size
+        onProgress(0, total)
+        var dirtyFingerprints = 0
+        val shards = ArrayList<ManifestShard>(total)
+        for ((i, range) in ranges.withIndex()) {
+            onEachShard()
             val galleries = sorted.subList(range.from, range.to)
-            val fingerprint = GidShards.Fingerprint().apply {
-                add(galleries.size)
-                galleries.forEach { add(it) }
-            }.value
+            val fingerprint = fingerprintOf(galleries)
             val known = byFingerprint[fingerprint]?.takeIf { shardFile(it).let { f -> f.exists() && f.length() > 0L } }
             val hash: String
             val size: Long
@@ -63,16 +99,26 @@ class FavoritesExportCache(private val dir: File, private val json: Json) {
                 hash = known
                 size = shardFile(known).length()
             } else {
-                val hashed = GidShards.writeHashed(json, FavoritesShard.serializer(), FavoritesShard(galleries = galleries.toList()), dir, SHARD_PREFIX)
+                val hashed = GidShards.writeHashed(json, FavoritesShard.serializer(), FavoritesShard(galleries = galleries), dir, SHARD_PREFIX)
                 hash = hashed.hash
                 size = hashed.size
                 fingerprints[hash] = fingerprint
+                byFingerprint[fingerprint] = hash
+                if (++dirtyFingerprints >= FINGERPRINT_FLUSH_INTERVAL) {
+                    GidShards.writeAtomically(fingerprintsFile, json.encodeToString(fingerprintsSerializer, fingerprints))
+                    dirtyFingerprints = 0
+                }
             }
-            ManifestShard(hash = hash, minGid = range.minGid, count = galleries.size, size = size)
-        }.filter { it.count > 0 }
-        val listed = shards.mapTo(HashSet()) { it.hash }
-        fingerprints.keys.retainAll { it in listed || shardFile(it).let { f -> f.exists() && f.length() > 0L } }
-        GidShards.writeAtomically(fingerprintsFile, json.encodeToString(fingerprintsSerializer, fingerprints))
+            if (galleries.isNotEmpty()) {
+                shards += ManifestShard(hash = hash, minGid = range.minGid, count = galleries.size, size = size)
+            }
+            onProgress(i + 1, total)
+        }
+        val listed = shards.mapTo(HashSet(shards.size * 2)) { it.hash }
+        val pruned = fingerprints.keys.retainAll { it in listed || shardFile(it).let { f -> f.exists() && f.length() > 0L } }
+        if (dirtyFingerprints > 0 || pruned || !fingerprintsFile.exists()) {
+            GidShards.writeAtomically(fingerprintsFile, json.encodeToString(fingerprintsSerializer, fingerprints))
+        }
         return FavoritesManifest(
             updatedAt = index.updatedAt,
             deviceId = index.deviceId,
@@ -115,8 +161,15 @@ class FavoritesExportCache(private val dir: File, private val json: Json) {
     companion object {
         const val MANIFEST_FILE = "manifest.json"
         const val SHARD_PREFIX = "shard-"
+        private const val FINGERPRINT_FLUSH_INTERVAL = 8
 
         private val HASH = Regex("[0-9a-f]{32}")
+
+        /** Content fingerprint of one shard's sorted [galleries]. */
+        fun fingerprintOf(galleries: List<IndexedGallery>): Long = GidShards.Fingerprint().apply {
+            add(galleries.size)
+            galleries.forEach { add(it) }
+        }.value
 
         /** A hash as [GidShards.writeHashed] makes them: nothing else may become part of a file name. */
         fun isValidHash(hash: String) = HASH.matches(hash)

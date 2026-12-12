@@ -82,7 +82,8 @@ private fun dumplog(uri: Uri): Unit = with(ctx) {
         AppConfig.externalCrashDir?.listFiles()?.let { files.addAll(it) }
         ZipOutputStream(outputStream).use { zipOs ->
             files.forEach { file ->
-                if (!file.isFile) return@forEach
+                // Fork: skip huge OOM heap dumps (.hprof) so exporting logs stays fast and lightweight
+                if (!file.isFile || file.name.endsWith(".hprof", ignoreCase = true)) return@forEach
                 val entry = ZipEntry(file.name)
                 zipOs.putNextEntry(entry)
                 file.inputStream().use { it.copyTo(zipOs) }

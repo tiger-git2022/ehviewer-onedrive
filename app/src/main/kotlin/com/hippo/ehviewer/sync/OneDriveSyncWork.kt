@@ -219,9 +219,10 @@ class CloudFavoritesWork(context: Context, workerParams: WorkerParameters) : Cor
                 // E-Hentai or the network failed: the checkpoint keeps what was read, the settings show why
                 logcat(CLOUD_FAVORITES_WORK_NAME, e)
                 OneDriveSyncState.withMutableSnapshot { it[OneDriveSyncState.cloudFavoritesWorkError] = OneDriveSync.errorMessage(e) }
-                // Signing in again needs the user, retrying cannot help
-                val authError = e is OneDriveAuthException || e.cause is OneDriveAuthException
-                if (!authError && runAttemptCount < MAX_CLOUD_FAVORITES_ATTEMPTS) Result.retry() else Result.failure()
+                // Signing in again needs the user; OOM retrying in a loop only causes GC thrashing and overheating
+                val nonRetryable = e is OneDriveAuthException || e.cause is OneDriveAuthException ||
+                    e is OutOfMemoryError || e.cause is OutOfMemoryError
+                if (!nonRetryable && runAttemptCount < MAX_CLOUD_FAVORITES_ATTEMPTS) Result.retry() else Result.failure()
             } finally {
                 notification.cancel()
             }
@@ -341,11 +342,17 @@ suspend fun resumeCloudFavoritesWork(context: Context) {
     enqueueCloudFavoritesWork(context, policy = ExistingWorkPolicy.REPLACE)
 }
 
-/** The app came to the foreground: work waiting to go on starts now, unless paused for an E-Hentai IP ban. */
+/** The app came to the foreground: work waiting to go on starts now, unless paused for an E-Hentai IP ban or error backoff. */
 suspend fun resumeWaitingCloudFavoritesWork(context: Context) {
+    val now = System.currentTimeMillis()
     val banUntil = OneDriveSyncState.cloudFavoritesIpBanUntil.value
-    if (banUntil > System.currentTimeMillis()) return
-    if (cloudFavoritesWorkInfo(context).first().waiting) resumeCloudFavoritesWork(context)
+    if (banUntil > now) return
+    val info = cloudFavoritesWorkInfo(context).first()
+    if (!info.waiting) return
+    // Fork: if the previous attempt failed and WorkManager scheduled a backoff retry, respect that cooldown on
+    // foreground transitions instead of immediately looping; the user can still tap to resume manually
+    if (OneDriveSyncState.cloudFavoritesWorkError.value != null && (info.nextRunAt ?: 0L) > now) return
+    resumeCloudFavoritesWork(context)
 }
 
 /**
