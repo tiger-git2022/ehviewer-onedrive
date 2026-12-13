@@ -17,6 +17,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
 import androidx.compose.material.icons.filled.ErrorOutline
+import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.SyncProblem
@@ -37,6 +38,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
@@ -85,7 +87,33 @@ private fun favoritesIndexChanged(): Boolean {
 }
 
 /** What [OneDriveSyncIcon] shows, the first that applies. */
-private enum class SyncIconState { RUNNING, PENDING, FAILED, SUCCEEDED, NOT_SYNCED }
+internal enum class SyncIconState { RUNNING, WAITING, PENDING, FAILED, SUCCEEDED, NOT_SYNCED }
+
+/**
+ * Fork: distinguishes an actively running sync/work from a queued/waiting [CloudFavoritesWork] (e.g. IP-ban cooldown
+ * or retry backoff) so waiting work renders a static icon instead of spinning an indeterminate progress indicator at
+ * 60–120 Hz inside the Liquid Glass search bar.
+ */
+internal fun resolveSyncIconState(
+    syncing: Boolean,
+    manualQueued: Boolean,
+    working: Boolean,
+    workRunning: Boolean,
+    workWaiting: Boolean,
+    changesPending: Boolean,
+    dirty: Boolean,
+    lastSyncFailed: Boolean,
+    lastSyncTime: Long,
+): SyncIconState = when {
+    syncing || manualQueued || working || workRunning -> SyncIconState.RUNNING
+    workWaiting -> SyncIconState.WAITING
+    changesPending -> SyncIconState.PENDING
+    lastSyncFailed && lastSyncTime > 0 -> SyncIconState.FAILED
+    // Before the first sync everything is to upload: "not synced" says it better
+    dirty && lastSyncTime > 0 -> SyncIconState.PENDING
+    lastSyncTime > 0 -> SyncIconState.SUCCEEDED
+    else -> SyncIconState.NOT_SYNCED
+}
 
 /**
  * State of the OneDrive sync in a toolbar (fork-only feature): not synced yet, changes waiting for a sync, syncing
@@ -108,8 +136,8 @@ fun OneDriveSyncIcon(onSynced: () -> Unit = {}) {
     // Queued to go on later: the shared favorites it changed are not "waiting" for the user, it uploads them itself
     val workInfo by remember { cloudFavoritesWorkInfo(appCtx) }.collectAsState(initial = CloudFavoritesWorkInfo())
     val export by OneDriveSyncState.exportFavoritesIndex.collectAsState()
-    val workQueued = export && workInfo.active
-    val running = syncing || manualQueued || working || workQueued
+    val workRunning = export && workInfo.running
+    val workWaiting = export && workInfo.waiting
     val changesPending by OneDriveSync.changesPending.collectAsState()
     val countdown by OneDriveSync.changeSyncCountdown.collectAsState()
     val lastSyncTime by OneDriveSyncState.lastSyncTime.collectAsState()
@@ -119,15 +147,17 @@ fun OneDriveSyncIcon(onSynced: () -> Unit = {}) {
         val changed by OneDriveSyncState.dirty(category).collectAsState()
         changed && OneDriveSyncState.isEnabled(category)
     }.any { it } || favoritesIndexChanged()
-    val state = when {
-        running -> SyncIconState.RUNNING
-        changesPending -> SyncIconState.PENDING
-        lastSyncFailed && lastSyncTime > 0 -> SyncIconState.FAILED
-        // Before the first sync everything is to upload: "not synced" says it better
-        dirty && lastSyncTime > 0 -> SyncIconState.PENDING
-        lastSyncTime > 0 -> SyncIconState.SUCCEEDED
-        else -> SyncIconState.NOT_SYNCED
-    }
+    val state = resolveSyncIconState(
+        syncing = syncing,
+        manualQueued = manualQueued,
+        working = working,
+        workRunning = workRunning,
+        workWaiting = workWaiting,
+        changesPending = changesPending,
+        dirty = dirty,
+        lastSyncFailed = lastSyncFailed,
+        lastSyncTime = lastSyncTime,
+    )
     val ipBanUntil by OneDriveSyncState.cloudFavoritesIpBanUntil.collectAsState()
     val nextRunAt = workInfo.nextRunAt
     val context = LocalContext.current
@@ -151,7 +181,7 @@ fun OneDriveSyncIcon(onSynced: () -> Unit = {}) {
         else -> null
     }
     val description = when (state) {
-        SyncIconState.RUNNING -> runningText ?: stringResource(id = R.string.onedrive_sync_running)
+        SyncIconState.RUNNING, SyncIconState.WAITING -> runningText ?: stringResource(id = R.string.onedrive_sync_running)
         SyncIconState.PENDING -> stringResource(id = R.string.onedrive_sync_status_pending)
         SyncIconState.FAILED -> stringResource(id = R.string.onedrive_sync_status_failed)
         SyncIconState.SUCCEEDED -> stringResource(id = R.string.onedrive_sync_status_succeeded)
@@ -161,9 +191,9 @@ fun OneDriveSyncIcon(onSynced: () -> Unit = {}) {
         onClick = {
             launch {
                 when {
-                    syncing || manualQueued || working -> snackbar(description)
+                    syncing || manualQueued || working || workRunning -> snackbar(description)
                     // Waiting to go on: it goes on now, in the foreground
-                    workQueued -> {
+                    workWaiting -> {
                         resumeCloudFavoritesWork(appCtx)
                         snackbar(appCtx.getString(R.string.onedrive_sync_cloud_favorites_resumed))
                     }
@@ -179,7 +209,13 @@ fun OneDriveSyncIcon(onSynced: () -> Unit = {}) {
         shapes = IconButtonDefaults.shapes(),
     ) {
         when (state) {
-            SyncIconState.RUNNING -> SyncRingProgress(fraction = runningFraction, color = LocalContentColor.current, modifier = Modifier.size(22.dp))
+            SyncIconState.RUNNING -> SyncRingProgress(
+                fraction = runningFraction,
+                color = LocalContentColor.current,
+                modifier = Modifier.size(22.dp).graphicsLayer {},
+            )
+            // Fork: waiting/paused work (IP-ban cooldown, Wi-Fi wait, retry backoff) renders a static icon with 0 redraws
+            SyncIconState.WAITING -> Icon(imageVector = Icons.Default.PauseCircleOutline, contentDescription = null)
             // Fork: with a countdown, how long the changes still wait
             SyncIconState.PENDING -> countdown?.let { SyncCountdownIcon(it) } ?: Icon(imageVector = Icons.Default.Schedule, contentDescription = null)
             SyncIconState.FAILED -> Icon(imageVector = Icons.Default.SyncProblem, contentDescription = null, tint = MaterialTheme.colorScheme.error)
@@ -268,7 +304,10 @@ fun OneDriveSyncProgressBanner(onHeightChanged: (Int) -> Unit, modifier: Modifie
                         )
                         // Waiting to go on: no bar, nothing moves
                         if (syncing || working) {
-                            SyncLinearProgress(fraction = shownFraction, modifier = Modifier.fillMaxWidth().padding(top = 6.dp))
+                            SyncLinearProgress(
+                                fraction = shownFraction,
+                                modifier = Modifier.fillMaxWidth().padding(top = 6.dp).graphicsLayer {},
+                            )
                         }
                     }
                 }

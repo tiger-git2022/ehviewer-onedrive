@@ -11,7 +11,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
-import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -19,15 +18,51 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.unit.dp
 import com.hippo.ehviewer.sync.OneDriveSync
+import kotlin.math.abs
 import kotlin.math.ceil
+import kotlinx.coroutines.delay
 
-// Share of the way to the new value each frame: a change fills the ring up again smoothly, a minute fades out smoothly
-private const val REFILL_STEP = 0.18f
+// Share of the way to the new value per refill frame: a change fills the ring up again smoothly, a minute fades out smoothly
+private const val REFILL_STEP = 0.28f
+private const val REFILL_EPSILON = 0.005f
+internal const val REFILL_FRAME_MILLIS = 33L
+
+// Fork: steady countdown ticks once per second instead of every vsync (60–120 Hz) so the icon does not keep the
+// Liquid Glass search bar redrawing its blur/refraction shader for 1–5 minutes straight
+internal const val COUNTDOWN_TICK_MILLIS = 1_000L
 
 // The five minutes in steps of a minute
 private const val BATCH_STEPS = 5
+
+internal data class CountdownFrame(
+    val minute: Float,
+    val batch: Float,
+    val animating: Boolean,
+)
+
+/** Advances [shownMinute]/[shownBatch] toward the countdown values at [now], reporting whether easing is still active. */
+internal fun stepCountdown(
+    shownMinute: Float,
+    shownBatch: Float,
+    targetMinute: Float,
+    targetBatch: Float,
+): CountdownFrame {
+    val targetSteps = ceil(targetBatch * BATCH_STEPS) / BATCH_STEPS
+    val nextMinute = follow(shownMinute, targetMinute)
+    val nextBatch = when {
+        shownBatch < 0f -> targetSteps
+        abs(targetSteps - shownBatch) <= REFILL_EPSILON -> targetSteps
+        else -> {
+            val stepped = shownBatch + (targetSteps - shownBatch) * REFILL_STEP
+            if (abs(targetSteps - stepped) <= REFILL_EPSILON) targetSteps else stepped
+        }
+    }
+    val animating = abs(targetMinute - nextMinute) > REFILL_EPSILON || abs(targetSteps - nextBatch) > REFILL_EPSILON
+    return CountdownFrame(minute = nextMinute, batch = nextBatch, animating = animating)
+}
 
 /**
  * Fork: the clock of changes waiting for a sync, with how long they still wait. The outer ring is the minute after the
@@ -39,20 +74,22 @@ private const val BATCH_STEPS = 5
 fun SyncCountdownIcon(countdown: OneDriveSync.ChangeSyncCountdown, modifier: Modifier = Modifier) {
     val accent = MaterialTheme.colorScheme.primary
     val content = LocalContentColor.current
-    // -1 before the first frame: shown at once, not filled up from nothing
+    // -1 before the first sample: shown at once, not filled up from nothing
     var minute by remember { mutableFloatStateOf(-1f) }
     var batch by remember { mutableFloatStateOf(-1f) }
     LaunchedEffect(countdown) {
         while (true) {
-            withFrameMillis { }
             val now = SystemClock.elapsedRealtime()
-            minute = follow(minute, countdown.minuteLeft(now))
-            // Whole minutes: a fifth of the circle each
-            val steps = ceil(countdown.batchLeft(now) * BATCH_STEPS) / BATCH_STEPS
-            batch = if (batch < 0f) steps else batch + (steps - batch) * REFILL_STEP
+            val targetMinute = countdown.minuteLeft(now)
+            val targetBatch = countdown.batchLeft(now)
+            val frame = stepCountdown(minute, batch, targetMinute, targetBatch)
+            minute = frame.minute
+            batch = frame.batch
+            if (!frame.animating && targetMinute <= 0f && targetBatch <= 0f) break
+            delay(if (frame.animating) REFILL_FRAME_MILLIS else COUNTDOWN_TICK_MILLIS)
         }
     }
-    Canvas(modifier = modifier.size(24.dp)) {
+    Canvas(modifier = modifier.size(24.dp).graphicsLayer {}) {
         // The minute, outside
         val ring = 2.dp.toPx()
         val ringRadius = size.minDimension / 2 - ring / 2
@@ -81,5 +118,12 @@ private fun DrawScope.arc(color: Color, fraction: Float, radius: Float, width: F
     )
 }
 
-/** Down with the time at once, up again (a new change) a step each frame. */
-private fun follow(shown: Float, target: Float) = if (shown < 0f || target < shown) target else shown + (target - shown) * REFILL_STEP
+/** Down with the time at once, up again (a new change) smoothly in a few frames. */
+private fun follow(shown: Float, target: Float) = when {
+    shown < 0f || target <= shown -> target
+    target - shown <= REFILL_EPSILON -> target
+    else -> {
+        val stepped = shown + (target - shown) * REFILL_STEP
+        if (target - stepped <= REFILL_EPSILON) target else stepped
+    }
+}

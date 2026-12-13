@@ -660,7 +660,7 @@ object OneDriveSync {
             mutableChangesPending.value = false
             try {
                 val start = SystemClock.elapsedRealtime()
-                val report = withContext(SyncWrite()) { doSync(manual = trigger == SyncTrigger.MANUAL) }
+                val report = withContext(SyncWrite()) { doSync(trigger) }
                 // Fork: after it went through: a failed sync leaves the countdown to try again
                 clearChangeCountdown()
                 logcat(TAG) { "Sync ($trigger) finished in ${SystemClock.elapsedRealtime() - start} ms" }
@@ -700,7 +700,22 @@ object OneDriveSync {
         result
     }
 
-    private suspend fun doSync(manual: Boolean): SyncReport {
+    /**
+     * Fork: whether a sync with [trigger] should launch [FavoritesIndexSync.startEhCheck]. Change-triggered syncs from
+     * non-favorite writes (e.g. reading progress updates while reading on a tablet) skip the E-Hentai favorites check
+     * and 150k-entry title scan so turning pages stays lightweight.
+     */
+    internal fun shouldStartEhCheck(
+        trigger: SyncTrigger,
+        favoritesIndexDirty: Boolean,
+        localFavoritesDirty: Boolean,
+    ): Boolean = when (trigger) {
+        SyncTrigger.CHANGE -> favoritesIndexDirty || localFavoritesDirty
+        SyncTrigger.MANUAL, SyncTrigger.LAUNCH, SyncTrigger.BACKGROUND -> true
+    }
+
+    private suspend fun doSync(trigger: SyncTrigger): SyncReport {
+        val manual = trigger == SyncTrigger.MANUAL
         val sections = SyncSection.all.filter { OneDriveSyncState.isEnabled(it.category) && (manual || it.category.automatic) }
         // Connecting, each category, the download lists (manual syncs only) and the favorites index
         val steps = sections.size + if (manual) 3 else 2
@@ -709,7 +724,12 @@ object OneDriveSync {
         updateAccount(account)
         val deviceId = ensureDeviceId()
         // Fork: the E-Hentai check of the cloud favorites runs beside the sync, not in its index step
-        if (!FavoritesIndexSync.working.value) FavoritesIndexSync.startEhCheck()
+        val startCheck = shouldStartEhCheck(
+            trigger = trigger,
+            favoritesIndexDirty = OneDriveSyncState.favoritesIndexDirty.value,
+            localFavoritesDirty = OneDriveSyncState.dirty(SyncCategory.FAVORITES).value,
+        )
+        if (startCheck && !FavoritesIndexSync.working.value) FavoritesIndexSync.startEhCheck()
         val listing = OneDriveClient.list(SHARED_FOLDER)
         val results = sections.mapIndexed { index, section ->
             mutableProgress.value = SyncRunProgress(categoryTitle(section.category), index + 2, steps)

@@ -419,4 +419,74 @@ class FavoritesIndexMergerTest {
         assertEquals(setOf(1L, 4L), pruned.japaneseTitles.keys)
         assertEquals(setOf(1L, 4L), pruned.defaultTitles.keys)
     }
+
+    @Test
+    fun smallBatchUpsertAndNewGalleriesFastPathMatchFullBehavior() {
+        // 20 galleries in cloud so 1–4 incoming entries trigger the small-batch fast path (valid.size <= cloud.size / 4)
+        val initial = (1L..20L).map { gallery(it, slot = (it % CLOUD_SLOT_COUNT).toInt(), titleJpn = "jp$it") }
+        val cloud = CloudFavorites(userKey = "u1", updatedAt = 1, refreshedAt = 10, slotNames = names, galleries = initial)
+
+        // No-op update returns exact same instance without copying
+        assertSame(cloud, FavoritesIndexMerger.upsert(cloud, listOf(gallery(3, slot = 3)), now = 5))
+        assertEquals(emptyList(), FavoritesIndexMerger.newGalleries(cloud, listOf(gallery(3, slot = 3))))
+
+        // Updating an existing gallery in place + adding a brand new gallery + duplicate gid in batch
+        val incoming = listOf(
+            gallery(5, slot = 9, title = "g5-new"),
+            gallery(5, slot = 8, title = "g5-final"),
+            gallery(99, slot = 2, title = "g99-a"),
+            gallery(99, slot = 4, title = "g99-b"),
+        )
+        assertEquals(listOf(5L, 5L, 99L, 99L), FavoritesIndexMerger.newGalleries(cloud, incoming).map { it.gid })
+        val updated = FavoritesIndexMerger.upsert(cloud, incoming, now = 77)
+        assertEquals(77, updated.updatedAt)
+        assertEquals(21, updated.galleries.size)
+        // Order preserved: gid 5 stays at index 4 with preserved titleJpn, gid 99 appended at end
+        assertEquals(gallery(5, slot = 8, title = "g5-final", titleJpn = "jp5"), updated.galleries[4])
+        assertEquals(gallery(99, slot = 4, title = "g99-b"), updated.galleries.last())
+    }
+
+    @Test
+    fun cloudSummarySkipsReloadOnlyWhenPageAndCountsAreUnchanged() {
+        val g1 = gallery(1, slot = 0, title = "t1", titleJpn = "日1")
+        val g2 = gallery(2, slot = 1, title = "t2", titleJpn = null)
+        val cloud = CloudFavorites(
+            userKey = "u1",
+            refreshedAt = 100L,
+            slotNames = names,
+            galleries = listOf(g1, g2),
+        )
+        val summary = FavoritesIndexSync.CloudSummary.from(cloud, mapOf(1L to g1, 2L to g2))
+        val counts = cloud.countBySlot()
+
+        // Identical page 1 (without Japanese titles, as HTML list pages return) + matching counts -> skip!
+        val page1 = listOf(gallery(1, slot = 0, title = "t1", titleJpn = null), gallery(2, slot = 1, title = "t2", titleJpn = null))
+        assertTrue(summary.canSkipPageCheck("u1", names, page1, counts))
+        // Different user -> cannot skip
+        assertTrue(!summary.canSkipPageCheck("u2", names, page1, counts))
+        // Renamed slot -> cannot skip
+        val renamed = names.toMutableList().apply { this[0] = "Renamed" }
+        assertTrue(!summary.canSkipPageCheck("u1", renamed, page1, counts))
+        // Slot count changed on website (e.g. deletion on an older page) -> cannot skip
+        val changedCounts = counts.toMutableList().apply { this[1] = 0 }
+        assertTrue(!summary.canSkipPageCheck("u1", names, page1, changedCounts))
+        // New gallery on page 1 -> cannot skip
+        assertTrue(!summary.canSkipPageCheck("u1", names, page1 + gallery(3, slot = 0), counts))
+        // Moved gallery on page 1 -> cannot skip
+        assertTrue(!summary.canSkipPageCheck("u1", names, listOf(gallery(1, slot = 2, title = "t1"), g2), counts))
+        // Unfinished-refresh mode (counts == null) can skip even when refreshedAt == 0 if page 1 is already known
+        val unrefreshed = summary.copy(refreshedAt = 0L)
+        assertTrue(!unrefreshed.canSkipPageCheck("u1", names, page1, counts))
+        assertTrue(unrefreshed.canSkipPageCheck("u1", names, page1, counts = null))
+    }
+
+    @Test
+    fun changeSyncSkipsEhCheckWhenOnlyNonFavoriteCategoriesChanged() {
+        assertTrue(!OneDriveSync.shouldStartEhCheck(SyncTrigger.CHANGE, favoritesIndexDirty = false, localFavoritesDirty = false))
+        assertTrue(OneDriveSync.shouldStartEhCheck(SyncTrigger.CHANGE, favoritesIndexDirty = true, localFavoritesDirty = false))
+        assertTrue(OneDriveSync.shouldStartEhCheck(SyncTrigger.CHANGE, favoritesIndexDirty = false, localFavoritesDirty = true))
+        assertTrue(OneDriveSync.shouldStartEhCheck(SyncTrigger.LAUNCH, favoritesIndexDirty = false, localFavoritesDirty = false))
+        assertTrue(OneDriveSync.shouldStartEhCheck(SyncTrigger.MANUAL, favoritesIndexDirty = false, localFavoritesDirty = false))
+        assertTrue(OneDriveSync.shouldStartEhCheck(SyncTrigger.BACKGROUND, favoritesIndexDirty = false, localFavoritesDirty = false))
+    }
 }

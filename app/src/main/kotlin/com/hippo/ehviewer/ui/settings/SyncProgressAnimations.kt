@@ -3,20 +3,18 @@ package com.hippo.ehviewer.ui.settings
 import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import androidx.compose.animation.core.FastOutSlowInEasing
-import androidx.compose.animation.core.LinearEasing
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
-import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.progressSemantics
 import androidx.compose.material3.ProgressIndicatorDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.State
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Modifier
@@ -38,6 +36,7 @@ import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.delay
 
 /*
  * Fork: progress of a running sync that shows it still works without moving the progress itself. The bar keeps its
@@ -89,7 +88,7 @@ fun ShimmerLinearProgress(
     trackColor: Color = ProgressIndicatorDefaults.linearTrackColor,
     style: SyncAnimationStyle = syncAnimationStyle(),
 ) {
-    val sweep = if (animationsEnabled()) infiniteFraction(style.shimmerMillis) else null
+    val sweep = if (animationsEnabled()) pacedFraction(style.shimmerMillis, pauseStart = SHIMMER_SWEEP_PART, pauseEnd = 1f) else null
     val height = style.barHeight
     val rtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     // From the start of the line: the right in right-to-left layouts, like the Material indicator
@@ -106,7 +105,7 @@ fun ShimmerLinearProgress(
         clipPath(Path().apply { addRoundRect(RoundRect(0f, 0f, done, size.height, radius)) }) {
             drawRect(color = color, size = Size(done, size.height))
             val t = sweep?.value ?: return@clipPath
-            if (t > SHIMMER_SWEEP_PART) return@clipPath
+            if (t >= SHIMMER_SWEEP_PART) return@clipPath
             // A band of a fixed width (at most the done part), from before its start to past its end, eased in and out
             val band = style.bandWidth.toPx().coerceAtMost(done).coerceAtLeast(8.dp.toPx())
             val start = -band + FastOutSlowInEasing.transform(t / SHIMMER_SWEEP_PART) * (done + band)
@@ -143,8 +142,8 @@ fun SoftRedrawRingProgress(
 ) {
     val strokeWidth = style.ringStroke
     val peak = (REDRAW_PEAK_ALPHA * style.redrawStrength).coerceAtMost(1f)
-    val redraw = if (animationsEnabled()) infiniteFraction(style.redrawMillis) else null
-    Canvas(modifier = modifier.progressSemantics(progress().coerceIn(0f, 1f))) {
+    val redraw = if (animationsEnabled()) pacedFraction(style.redrawMillis, pauseStart = REDRAW_DRAW_PART, pauseEnd = REDRAW_HOLD_END) else null
+    Canvas(modifier = modifier.progressSemantics(progress().coerceIn(0f, 1f)).graphicsLayer {}) {
         val stroke = strokeWidth.toPx()
         val topLeft = Offset(stroke / 2, stroke / 2)
         val arcSize = Size(size.width - stroke, size.height - stroke)
@@ -165,13 +164,31 @@ fun SoftRedrawRingProgress(
     }
 }
 
+// Fork: 30 fps during motion and 0 redraws during pause/hold windows keeps active sync animations smooth while
+// avoiding 120 Hz GPU/RenderThread saturation inside Liquid Glass bars
+private const val PACED_FRAME_MILLIS = 33L
+
 @Composable
-private fun infiniteFraction(millis: Int): State<Float> = rememberInfiniteTransition(label = "syncProgress").animateFloat(
-    initialValue = 0f,
-    targetValue = 1f,
-    animationSpec = infiniteRepeatable(tween(millis, easing = LinearEasing)),
-    label = "syncProgressFraction",
-)
+private fun pacedFraction(millis: Int, pauseStart: Float, pauseEnd: Float): State<Float> {
+    val state = remember(millis, pauseStart, pauseEnd) { mutableFloatStateOf(0f) }
+    LaunchedEffect(millis, pauseStart, pauseEnd) {
+        val cycle = millis.coerceAtLeast(1).toLong()
+        val started = SystemClock.elapsedRealtime()
+        while (true) {
+            val elapsed = (SystemClock.elapsedRealtime() - started) % cycle
+            val t = elapsed.toFloat() / cycle
+            if (t >= pauseStart && t < pauseEnd) {
+                state.floatValue = pauseStart
+                val resumeAt = (pauseEnd * cycle).toLong()
+                delay((resumeAt - elapsed).coerceAtLeast(PACED_FRAME_MILLIS))
+            } else {
+                state.floatValue = t
+                delay(PACED_FRAME_MILLIS)
+            }
+        }
+    }
+    return state
+}
 
 /** False with "Remove animations" (animator duration scale 0); follows changes to that setting. */
 @Composable

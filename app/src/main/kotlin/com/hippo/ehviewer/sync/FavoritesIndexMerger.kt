@@ -31,9 +31,44 @@ object FavoritesIndexMerger {
         category = if (new.category != 0) new.category else category,
     )
 
+    /** Fork: true when upserting [incoming] over [existing] leaves every field unchanged. */
+    internal fun isNoOpUpdate(existing: IndexedGallery, incoming: IndexedGallery): Boolean = existing.updatedWith(incoming) == existing
+
     fun upsert(cloud: CloudFavorites, galleries: List<IndexedGallery>, now: Long): CloudFavorites {
         val valid = galleries.filter { it.slot in 0 until CLOUD_SLOT_COUNT }
         if (valid.isEmpty()) return cloud
+        // Fork: fast path for small batches (1–50 galleries against 100k+ stored) avoids allocating a 150k LinkedHashMap
+        if (valid.size <= cloud.galleries.size / 4) {
+            val wanted = HashSet<Long>(valid.size * 2)
+            valid.forEach { wanted += it.gid }
+            val matched = HashMap<Long, IndexedGallery>(wanted.size * 2)
+            cloud.galleries.forEach { if (it.gid in wanted) matched[it.gid] = it }
+            val updates = LinkedHashMap<Long, IndexedGallery>(wanted.size * 2)
+            var changed = false
+            valid.forEach { new ->
+                val old = if (updates.containsKey(new.gid)) updates[new.gid] else matched[new.gid]
+                val merged = old?.updatedWith(new) ?: new
+                if (merged != old) {
+                    updates[new.gid] = merged
+                    changed = true
+                }
+            }
+            if (!changed) return cloud
+            val result = ArrayList<IndexedGallery>(cloud.galleries.size + updates.size)
+            val emitted = HashSet<Long>(updates.size * 2)
+            cloud.galleries.forEach { gallery ->
+                val updated = updates[gallery.gid]
+                if (updated != null) {
+                    if (emitted.add(gallery.gid)) result += updated
+                } else {
+                    result += gallery
+                }
+            }
+            updates.forEach { (gid, merged) ->
+                if (gid !in matched) result += merged
+            }
+            return cloud.copy(updatedAt = now, galleries = result)
+        }
         val byGid = cloud.galleries.associateByTo(LinkedHashMap()) { it.gid }
         var changed = false
         valid.forEach { new ->
@@ -87,8 +122,13 @@ object FavoritesIndexMerger {
 
     /** Galleries of a favorites page the known list does not have in that slot: favorites added on the website. */
     fun newGalleries(cloud: CloudFavorites, galleries: List<IndexedGallery>): List<IndexedGallery> {
-        val known = cloud.galleries.associate { it.gid to it.slot }
-        return galleries.filter { it.slot in 0 until CLOUD_SLOT_COUNT && known[it.gid] != it.slot }
+        val valid = galleries.filter { it.slot in 0 until CLOUD_SLOT_COUNT }
+        if (valid.isEmpty()) return emptyList()
+        // Fork: only index gids present on the page (~25–50) instead of allocating a 150k map
+        val wanted = valid.mapTo(HashSet(valid.size * 2)) { it.gid }
+        val known = HashMap<Long, Int>(wanted.size * 2)
+        cloud.galleries.forEach { if (it.gid in wanted) known[it.gid] = it.slot }
+        return valid.filter { known[it.gid] != it.slot }
     }
 
     /** Galleries added, removed or moved to another slot between [before] and [after]. */
@@ -285,11 +325,13 @@ object FavoritesIndexMerger {
      * Slots to read again page by page: all of them when the list was never read completely, otherwise the slots
      * whose count shown by E-Hentai differs from the known list (favorites removed or moved on the website).
      */
-    fun slotsToRefresh(cloud: CloudFavorites, counts: List<Int>): List<Int> {
-        if (cloud.refreshedAt == 0L) return ALL_CLOUD_SLOTS
-        if (counts.size != CLOUD_SLOT_COUNT) return emptyList()
-        val known = cloud.countBySlot()
-        return ALL_CLOUD_SLOTS.filter { counts[it] != known[it] }
+    fun slotsToRefresh(cloud: CloudFavorites, counts: List<Int>): List<Int> = slotsToRefresh(cloud.refreshedAt, cloud.countBySlot(), counts)
+
+    /** Fork: [slotsToRefresh] using precomputed [knownCounts] so unchanged checks avoid reloading 150k galleries. */
+    fun slotsToRefresh(refreshedAt: Long, knownCounts: List<Int>, counts: List<Int>): List<Int> {
+        if (refreshedAt == 0L) return ALL_CLOUD_SLOTS
+        if (counts.size != CLOUD_SLOT_COUNT || knownCounts.size != CLOUD_SLOT_COUNT) return emptyList()
+        return ALL_CLOUD_SLOTS.filter { counts[it] != knownCounts[it] }
     }
 
     /** The cloud part another device uploaded, if it is newer than the copy of this device. */

@@ -16,6 +16,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.rememberTextMeasurer
@@ -156,7 +157,7 @@ fun SyncLinearProgress(fraction: Float?, modifier: Modifier = Modifier) {
         // Fork: a light sweeps over the done part, see ShimmerLinearProgress
         ShimmerLinearProgress(progress = { animated }, modifier = modifier)
     } else {
-        LinearProgressIndicator(modifier = modifier)
+        LinearProgressIndicator(modifier = modifier.graphicsLayer {})
     }
 }
 
@@ -168,6 +169,6 @@ fun SyncRingProgress(fraction: Float?, color: Color, modifier: Modifier = Modifi
         // Fork: the done arc is redrawn faintly now and then, see SoftRedrawRingProgress
         SoftRedrawRingProgress(progress = { animated }, color = color, modifier = modifier)
     } else {
-        CircularProgressIndicator(modifier = modifier, color = color, strokeWidth = syncAnimationStyle().ringStroke)
+        CircularProgressIndicator(modifier = modifier.graphicsLayer {}, color = color, strokeWidth = syncAnimationStyle().ringStroke)
     }
 }

@@ -162,6 +162,63 @@ object FavoritesIndexSync {
             cacheRef = value?.let(::SoftReference)
         }
 
+    private const val MAX_SUMMARY_KNOWN = 256
+
+    /**
+     * Fork: lightweight strongly-referenced summary of [CloudFavorites] (only slot counts, slot names, and a small
+     * window of recently checked page-1 galleries) so 60-second checks can confirm nothing changed on E-Hentai without
+     * decompressing 150+ shards from disk after [cacheRef] is reclaimed by GC.
+     */
+    internal data class CloudSummary(
+        val userKey: String?,
+        val refreshedAt: Long,
+        val slotNames: List<String>,
+        val slotCounts: List<Int>,
+        val knownByGid: Map<Long, IndexedGallery> = emptyMap(),
+    ) {
+        fun canSkipPageCheck(
+            user: String?,
+            pageSlotNames: List<String>,
+            pageGalleries: List<IndexedGallery>,
+            counts: List<Int>? = null,
+        ): Boolean {
+            if (userKey != user) return false
+            if (pageSlotNames.size == CLOUD_SLOT_COUNT && pageSlotNames != slotNames) return false
+            if (counts != null) {
+                if (refreshedAt == 0L) return false
+                if (FavoritesIndexMerger.slotsToRefresh(refreshedAt, slotCounts, counts).isNotEmpty()) return false
+            }
+            return pageGalleries.all { gallery ->
+                if (gallery.slot !in 0 until CLOUD_SLOT_COUNT) {
+                    true
+                } else {
+                    val known = knownByGid[gallery.gid]
+                    known != null && FavoritesIndexMerger.isNoOpUpdate(known, gallery)
+                }
+            }
+        }
+
+        companion object {
+            fun from(cloud: CloudFavorites, knownByGid: Map<Long, IndexedGallery> = emptyMap()) = CloudSummary(
+                userKey = cloud.userKey,
+                refreshedAt = cloud.refreshedAt,
+                slotNames = cloud.slotNames,
+                slotCounts = cloud.countBySlot(),
+                knownByGid = knownByGid,
+            )
+        }
+    }
+
+    @Volatile
+    private var cloudSummary: CloudSummary? = null
+
+    /**
+     * Fork: `(cloudVersion, favoritesIndexVersion)` when a title lookup scan found no missing Japanese/Panda titles,
+     * so repeated syncs do not reload 150k favorites from disk to re-scan the same clean state.
+     */
+    @Volatile
+    private var cleanTitleScanVersions: Pair<Long, Long>? = null
+
     /** Fork: the E-Hentai check of the last sync, see [startEhCheck]. */
     @Volatile
     private var ehCheckJob: Job? = null
@@ -233,7 +290,12 @@ object FavoritesIndexSync {
             null
         }
         storeRead = true
-        return (stored ?: loadLegacyStoreLocked() ?: CloudFavorites()).also { cache = it }
+        return (stored ?: loadLegacyStoreLocked() ?: CloudFavorites()).also {
+            cache = it
+            if (cloudSummary?.userKey != it.userKey || cloudSummary?.refreshedAt != it.refreshedAt) {
+                cloudSummary = CloudSummary.from(it)
+            }
+        }
     }
 
     /** Fork: [store] was read in this process, see [loadLocked]. Guarded by [mutex]. */
@@ -342,11 +404,50 @@ object FavoritesIndexSync {
     private fun saveLocked(new: CloudFavorites, loaded: CloudFavorites): Boolean {
         if (new == loaded) return false
         cache = new
+        // Fork: clear knownByGid on any mutation so the lightweight summary never serves stale entries
+        cloudSummary = CloudSummary.from(new)
         // Fork: only the shards the change touches are written, see CloudFavoritesStore
         store.save(new)
         mutableCloudVersion.value++
         AutoDownload.onCloudFavoritesSaved(new)
         return true
+    }
+
+    /**
+     * Fork: remembers the page-1 entries confirmed present in the current in-memory [cache] so later unchanged checks
+     * skip `store.load()`. Runs under [mutex] so it can never race with [saveLocked].
+     */
+    private suspend fun recordPageSummary(user: String?, pageGalleries: List<IndexedGallery>) = withContext(Dispatchers.IO) {
+        mutex.withLock {
+            val loaded = cache ?: return@withLock
+            val cloud = FavoritesIndexMerger.forUser(loaded, user)
+            val wanted = pageGalleries.asSequence()
+                .filter { it.slot in 0 until CLOUD_SLOT_COUNT }
+                .mapTo(HashSet()) { it.gid }
+            val base = cloudSummary?.takeIf { it.userKey == cloud.userKey && it.refreshedAt == cloud.refreshedAt }
+                ?: CloudSummary.from(cloud)
+            val merged = LinkedHashMap<Long, IndexedGallery>(base.knownByGid.size + wanted.size)
+            merged.putAll(base.knownByGid)
+            if (wanted.isNotEmpty()) {
+                cloud.galleries.forEach { gallery ->
+                    if (gallery.gid in wanted) {
+                        merged.remove(gallery.gid)
+                        merged[gallery.gid] = gallery
+                    }
+                }
+            }
+            while (merged.size > MAX_SUMMARY_KNOWN) {
+                val firstKey = merged.keys.firstOrNull() ?: break
+                merged.remove(firstKey)
+            }
+            cloudSummary = CloudSummary(
+                userKey = cloud.userKey,
+                refreshedAt = cloud.refreshedAt,
+                slotNames = cloud.slotNames,
+                slotCounts = cloud.countBySlot(),
+                knownByGid = merged,
+            )
+        }
     }
 
     /**
@@ -820,7 +921,11 @@ object FavoritesIndexSync {
                     lastCheckUser = user
                     clearIpBanIfSet()
                     updateSettings(page)
+                    val galleries = pageGalleries(FavListUrlBuilder.FAV_CAT_ALL, page)
+                    // Fork: skip decompressing 150k favorites from disk when page 1 is already known unchanged
+                    if (cloudSummary?.canSkipPageCheck(user, page.catArray, galleries) == true) return
                     update(user, userEdit = false, transform = pageUpdate(FavListUrlBuilder.FAV_CAT_ALL, page))
+                    recordPageSummary(user, galleries)
                 }
             }
             return
@@ -835,12 +940,18 @@ object FavoritesIndexSync {
         clearIpBanIfSet()
         updateSettings(page)
         val counts = page.countArray
+        val firstPageGalleries = pageGalleries(FavListUrlBuilder.FAV_CAT_ALL, page)
+        // Fork: when slot counts, slot names and page 1 match the lightweight in-memory summary, nothing changed on
+        // E-Hentai — avoid reloading 150k favorites from disk
+        if (cloudSummary?.canSkipPageCheck(user, page.catArray, firstPageGalleries, counts) == true) return
         var pageCount = 1
+        var galleries = firstPageGalleries
         while (true) {
             val before = current()
-            val added = FavoritesIndexMerger.newGalleries(before, pageGalleries(FavListUrlBuilder.FAV_CAT_ALL, page))
+            val added = FavoritesIndexMerger.newGalleries(before, galleries)
             update(user, transform = pageUpdate(FavListUrlBuilder.FAV_CAT_ALL, page))
             val cloud = current()
+            if (pageCount == 1) recordPageSummary(user, galleries)
             val slots = FavoritesIndexMerger.slotsToRefresh(cloud, counts)
             if (slots.isEmpty()) return
             val cursor = page.next
@@ -853,6 +964,7 @@ object FavoritesIndexSync {
             delay(PAGE_INTERVAL_MILLIS)
             page = fetchFavoritesPageWithRetry(FavListUrlBuilder().apply { setIndex(cursor, isNext = true) }.build())
             if (userKey() != user) return
+            galleries = pageGalleries(FavListUrlBuilder.FAV_CAT_ALL, page)
             pageCount++
         }
     }
@@ -868,7 +980,8 @@ object FavoritesIndexSync {
             AutoDownload.reportIssue(AutoDownloadIssueStage.CHECK_FAVORITES, NotLoggedInException())
             return
         }
-        val before = current()
+        // Fork: compare cloudVersion instead of calling current() before/after, avoiding 150k disk reloads and strong refs
+        val versionBefore = mutableCloudVersion.value
         try {
             checkCloudFavorites(force)
             AutoDownload.clearIssue(AutoDownloadIssueStage.CHECK_FAVORITES)
@@ -878,7 +991,7 @@ object FavoritesIndexSync {
             logcat(TAG, e)
             AutoDownload.reportIssue(AutoDownloadIssueStage.CHECK_FAVORITES, e)
         }
-        if (current() != before && enabled) OneDriveSync.scheduleFavoritesIndexSync()
+        if (mutableCloudVersion.value != versionBefore && enabled) OneDriveSync.scheduleFavoritesIndexSync()
         // Fork: what failed before (no network) is tried again, even when the list did not change since
         AutoDownload.retry()
     }
@@ -907,24 +1020,31 @@ object FavoritesIndexSync {
             runEhStep {
                 // Fork: do not scan 150k favorites or hammer api.php on every launch while an API IP ban is active
                 if (isApiIpBanned()) return@runEhStep
+                val scanVersions = mutableCloudVersion.value to OneDriveSync.favoritesIndexVersion()
+                if (cleanTitleScanVersions == scanVersions) return@runEhStep
                 // Not shown: the sync shows its own steps
                 val progress = MutableStateFlow<StepProgress?>(null)
-                try {
+                // null = skipped because another lookup holds titleMutex; false = scanned and nothing missing
+                val hadMissingJpn = try {
                     lookUpJapaneseTitles(limit = TITLE_LOOKUPS_PER_SYNC, progress = progress)
                 } catch (e: FavoritesIpBanException) {
                     logcat(TAG, e.ban)
                     val waitMs = recordIpBan(e.ban, fromApi = e.fromApi)
                     enqueueCloudFavoritesWork(appCtx, policy = ExistingWorkPolicy.KEEP, delayMillis = waitMs)
                     return@runEhStep
-                }
+                } ?: return@runEhStep
                 // Many favorites without a Japanese title (the first sync of a large list): the work looks them up
                 val cloud = current()
-                val local = localIndexed()
-                val hasMissingJpn = FavoritesIndexMerger.missingJapaneseTitles(local, cloud, limit = 1).isNotEmpty()
+                val pendingPanda = FavoritesIndexMerger.pendingPandaGids(cloud)
+                val local = if (hadMissingJpn || (pandaDue() && pendingPanda.isNotEmpty())) localIndexed() else emptyList()
+                val hasMissingJpn = hadMissingJpn && FavoritesIndexMerger.missingJapaneseTitles(local, cloud, limit = 1).isNotEmpty()
                 val hasMissingPanda = !hasMissingJpn && pandaDue() &&
-                    FavoritesIndexMerger.pendingPandaGids(cloud).let { it.isNotEmpty() && FavoritesIndexMerger.missingPandaTitles(local, cloud, it).isNotEmpty() }
+                    pendingPanda.isNotEmpty() && FavoritesIndexMerger.missingPandaTitles(local, cloud, pendingPanda).isNotEmpty()
                 if (hasMissingJpn || hasMissingPanda) {
+                    cleanTitleScanVersions = null
                     enqueueCloudFavoritesWork(appCtx)
+                } else if (!hadMissingJpn && pendingPanda.isEmpty()) {
+                    cleanTitleScanVersions = mutableCloudVersion.value to OneDriveSync.favoritesIndexVersion()
                 }
             }
             if (OneDriveSync.favoritesIndexVersion() != version && enabled) OneDriveSync.scheduleFavoritesIndexSync()
@@ -986,15 +1106,15 @@ object FavoritesIndexSync {
         part: ClosedFloatingPointRange<Float> = 0f..1f,
         wait: Boolean = false,
         onBatch: suspend () -> Unit = {},
-    ) {
+    ): Boolean? {
         if (wait) {
             titleMutex.lock()
         } else if (!titleMutex.tryLock()) {
-            return
+            return null
         }
         try {
             val missing = FavoritesIndexMerger.missingJapaneseTitles(localIndexed(), current(), limit, fromEnd = lookUpFromEnd())
-            if (missing.isEmpty()) return
+            if (missing.isEmpty()) return false
             var found = 0
             var requested = false
             for ((i, all) in missing.chunked(TITLE_LOOKUP_CHUNK).withIndex()) {
@@ -1020,6 +1140,7 @@ object FavoritesIndexSync {
                 onBatch()
             }
             logcat(TAG) { "Looked up $found of ${missing.size} titles" }
+            return true
         } finally {
             titleMutex.unlock()
         }
@@ -1458,6 +1579,7 @@ object FavoritesIndexSync {
         lastBuilt = null
         lastCheck = 0L
         lastCheckUser = null
+        cleanTitleScanVersions = null
         // The other account may hold a single file of format 1 too
         legacyIndexRemoved = false
     }
