@@ -1,7 +1,9 @@
 package com.hippo.ehviewer.updater
 
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ForkVersionTest {
@@ -52,5 +54,25 @@ class ForkVersionTest {
         assertTrue(ForkVersion.isNewer("4.0.0", "3.99.99"))
         assertFalse(ForkVersion.isNewer("3.18.0", "3.18.0"))
         assertFalse(ForkVersion.isNewer("3.17.9", "3.18.0"))
+    }
+
+    @Test
+    fun updateSpeedPolicyAbortsPersistentlySlowProxyAndRewritesUrl() {
+        val slow = 50L * 1024
+        val fast = 500L * 1024
+        // Before warm-up window, do not abort yet
+        assertFalse(UpdateSpeedPolicy.shouldAbortSlowProxy(seconds = 6, speed = slow, slowCuts = 0))
+        // Sustained slow after warm-up window -> abort proxy and try GitHub
+        assertTrue(UpdateSpeedPolicy.shouldAbortSlowProxy(seconds = 8, speed = slow, slowCuts = 0))
+        // Slow cut occurred with slow speed -> abort proxy
+        assertTrue(UpdateSpeedPolicy.shouldAbortSlowProxy(seconds = 6, speed = slow, slowCuts = 1))
+        // Healthy proxy speed stays on proxy
+        assertFalse(UpdateSpeedPolicy.shouldAbortSlowProxy(seconds = 20, speed = fast, slowCuts = 1))
+
+        assertEquals(
+            "https://github.com/tiger-git2022/ehviewer-onedrive/releases/download/v3.34.5/app.apk",
+            UpdateSpeedPolicy.toDirectGithubUrl("${PROXY_GITHUB_PREFIX}tiger-git2022/ehviewer-onedrive/releases/download/v3.34.5/app.apk"),
+        )
+        assertNull(UpdateSpeedPolicy.toDirectGithubUrl("https://github.com/tiger-git2022/ehviewer-onedrive/releases/download/v3.34.5/app.apk"))
     }
 }

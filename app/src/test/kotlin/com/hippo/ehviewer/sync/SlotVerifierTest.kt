@@ -2,6 +2,7 @@ package com.hippo.ehviewer.sync
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -242,5 +243,34 @@ class SlotVerifierTest {
         assertEquals(30 * 60_000L, IpBanPolicy.cooldownMillis("IP banned", 2))
         assertEquals(60 * 60_000L, IpBanPolicy.cooldownMillis("IP banned", 3))
         assertEquals(120 * 60_000L, IpBanPolicy.cooldownMillis("IP banned", 4))
+    }
+
+    @Test
+    fun apiBanIsNotClearedByHtmlPageSuccess() {
+        assertFalse(IpBanPolicy.shouldClearBan(banUntil = 0L, banCount = 0, isApiBan = false, succeededApi = false))
+        assertFalse(IpBanPolicy.shouldClearBan(banUntil = 10_000L, banCount = 1, isApiBan = true, succeededApi = false))
+        assertTrue(IpBanPolicy.shouldClearBan(banUntil = 10_000L, banCount = 1, isApiBan = true, succeededApi = true))
+        assertTrue(IpBanPolicy.shouldClearBan(banUntil = 10_000L, banCount = 1, isApiBan = false, succeededApi = false))
+        assertTrue(IpBanPolicy.shouldClearBan(banUntil = 10_000L, banCount = 1, isApiBan = false, succeededApi = true))
+    }
+
+    @Test
+    fun persistedCleanBuildSkipsUnchangedAcrossRestarts() {
+        val interval = 6 * 60 * 60_000L
+        val key = IpBanPolicy.builtIndexKey(user = "u1", signedIn = true, deviceId = "dev1", deviceName = "vivo", eTag = "etag-1")
+        val t0 = 1_700_000_000_000L
+        // Within 6h with matching eTag and signature -> skip rebuild
+        assertTrue(IpBanPolicy.canSkipUnchangedBuild(t0 + 60_000L, t0, key, key, "etag-1", "etag-1", interval))
+        // Past 6h rebuild interval -> rebuild
+        assertFalse(IpBanPolicy.canSkipUnchangedBuild(t0 + interval, t0, key, key, "etag-1", "etag-1", interval))
+        // Clock jumped backwards -> rebuild safely
+        assertFalse(IpBanPolicy.canSkipUnchangedBuild(t0 - 1L, t0, key, key, "etag-1", "etag-1", interval))
+        // Remote eTag changed -> rebuild
+        assertFalse(IpBanPolicy.canSkipUnchangedBuild(t0 + 60_000L, t0, key, key, "etag-2", "etag-1", interval))
+        // Device name or account changed -> signature mismatch -> rebuild
+        val otherKey = IpBanPolicy.builtIndexKey(user = "u2", signedIn = true, deviceId = "dev1", deviceName = "vivo", eTag = "etag-1")
+        assertFalse(IpBanPolicy.canSkipUnchangedBuild(t0 + 60_000L, t0, key, otherKey, "etag-1", "etag-1", interval))
+        // Never built before -> rebuild
+        assertFalse(IpBanPolicy.canSkipUnchangedBuild(t0 + 60_000L, 0L, null, key, "etag-1", "etag-1", interval))
     }
 }

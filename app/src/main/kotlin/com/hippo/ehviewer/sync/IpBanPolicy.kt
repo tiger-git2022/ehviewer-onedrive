@@ -49,4 +49,36 @@ object IpBanPolicy {
         val shift = (consecutiveBans - 1).coerceIn(0, 3)
         return (DEFAULT_COOLDOWN_MS shl shift).coerceAtMost(MAX_DEFAULT_COOLDOWN_MS)
     }
+
+    /**
+     * Fork: whether a successful request of kind [succeededApi] (true = `api.php`, false = HTML `favorites.php`)
+     * may clear an active IP ban state. E-Hentai bans `api.php` independently of HTML pages, so a successful HTML
+     * page load must not wipe an active API ban.
+     */
+    fun shouldClearBan(banUntil: Long, banCount: Int, isApiBan: Boolean, succeededApi: Boolean): Boolean {
+        if (banUntil == 0L && banCount == 0) return false
+        return succeededApi || !isApiBan
+    }
+
+    /** Fork: signature of the inputs that determine whether a clean favorites index can skip rebuilding. */
+    fun builtIndexKey(user: String?, signedIn: Boolean, deviceId: String, deviceName: String, eTag: String): String = listOf(eTag, signedIn.toString(), user.orEmpty(), deviceId, deviceName).joinToString("\u0000")
+
+    /**
+     * Fork: whether a clean favorites index (no dirty local/cloud changes) can reuse the last verified build without
+     * reloading 100k+ favorites from disk on cold launch.
+     */
+    fun canSkipUnchangedBuild(
+        nowMillis: Long,
+        lastBuiltAt: Long,
+        lastBuiltKey: String?,
+        currentKey: String?,
+        remoteETag: String?,
+        storedETag: String?,
+        rebuildIntervalMillis: Long,
+    ): Boolean {
+        if (remoteETag == null || remoteETag != storedETag) return false
+        if (currentKey == null || lastBuiltKey == null || currentKey != lastBuiltKey) return false
+        if (lastBuiltAt <= 0L) return false
+        return nowMillis - lastBuiltAt in 0 until rebuildIntervalMillis
+    }
 }

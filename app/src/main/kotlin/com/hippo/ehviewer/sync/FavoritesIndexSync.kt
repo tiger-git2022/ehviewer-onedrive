@@ -1,6 +1,7 @@
 package com.hippo.ehviewer.sync
 
 import android.os.SystemClock
+import androidx.work.ExistingWorkPolicy
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.model.BaseGalleryInfo
 import com.ehviewer.core.model.GalleryInfo
@@ -10,6 +11,7 @@ import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.data.FavListUrlBuilder
+import com.hippo.ehviewer.client.exception.IpBannedException
 import com.hippo.ehviewer.client.exception.NoHitsFoundException
 import com.hippo.ehviewer.client.exception.NotLoggedInException
 import com.hippo.ehviewer.client.parser.FavParserResult
@@ -106,9 +108,11 @@ object FavoritesIndexSync {
     /** [CloudFavoritesWork] uploads the index this often, so other apps see the favorites read so far. */
     private const val WORK_UPLOAD_INTERVAL_MILLIS = 10 * 60_000L
 
-    // One batch of EhEngine.fillGalleryListByApi (5 requests of 25 galleries) and its pause before the next batch
-    private const val TITLE_LOOKUP_CHUNK = 125
-    private const val TITLE_LOOKUP_INTERVAL_MILLIS = 5_000L
+    // Fork: background title lookup runs strictly sequentially (4 requests of 25 galleries with 1.5 s spacing, then 6 s
+    // pause) instead of 3-way parallel bursts, following E-Hentai's API rate-limit rules to avoid 4-hour IP bans
+    private const val TITLE_LOOKUP_CHUNK = 100
+    private const val TITLE_LOOKUP_REQUEST_DELAY_MILLIS = 1_500L
+    private const val TITLE_LOOKUP_INTERVAL_MILLIS = 6_000L
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val mutex = Mutex()
@@ -163,13 +167,19 @@ object FavoritesIndexSync {
     private var ehCheckJob: Job? = null
 
     /**
-     * Fork: what the index this process last uploaded (or found unchanged) was built from, see [skipUnchanged].
-     * [at] is in [SystemClock.elapsedRealtime] time.
+     * Fork: what the index last uploaded (or found unchanged) was built from, see [skipUnchanged].
+     * [at] is wall-clock epoch ms and also persisted in [OneDriveSyncState] so cold launches skip rebuilding 100k+
+     * favorites when nothing changed.
      */
-    private data class BuiltIndex(val at: Long, val user: String?, val signedIn: Boolean, val deviceId: String, val deviceName: String, val eTag: String?)
+    private data class BuiltIndex(val at: Long, val user: String?, val signedIn: Boolean, val deviceId: String, val deviceName: String, val eTag: String?) {
+        fun key(): String? = eTag?.let { IpBanPolicy.builtIndexKey(user, signedIn, deviceId, deviceName, it) }
+    }
 
     @Volatile
     private var lastBuilt: BuiltIndex? = null
+
+    /** Fork: wraps [IpBannedException] with whether it originated from `api.php` vs HTML `favorites.php`. */
+    internal class FavoritesIpBanException(val fromApi: Boolean, val ban: IpBannedException) : Exception(ban.message, ban)
 
     /** [SystemClock.elapsedRealtime] of the last count check, 0 before the first one. */
     @Volatile
@@ -586,14 +596,38 @@ object FavoritesIndexSync {
         completeRefresh(user, slotNames)
     }
 
-    private suspend fun clearIpBanIfSet() {
-        if (OneDriveSyncState.cloudFavoritesIpBanUntil.value != 0L || OneDriveSyncState.cloudFavoritesIpBanCount.value != 0) {
-            OneDriveSyncState.withMutableSnapshot {
-                it[OneDriveSyncState.cloudFavoritesIpBanUntil] = 0L
-                it[OneDriveSyncState.cloudFavoritesIpBanCount] = 0
-            }
+    private suspend fun clearIpBanIfSet(fromApi: Boolean = false) {
+        if (!IpBanPolicy.shouldClearBan(
+                banUntil = OneDriveSyncState.cloudFavoritesIpBanUntil.value,
+                banCount = OneDriveSyncState.cloudFavoritesIpBanCount.value,
+                isApiBan = OneDriveSyncState.cloudFavoritesIpBanApi.value,
+                succeededApi = fromApi,
+            )
+        ) {
+            return
+        }
+        OneDriveSyncState.withMutableSnapshot {
+            it[OneDriveSyncState.cloudFavoritesIpBanUntil] = 0L
+            it[OneDriveSyncState.cloudFavoritesIpBanCount] = 0
+            it[OneDriveSyncState.cloudFavoritesIpBanApi] = false
         }
     }
+
+    /** Fork: persists an E-Hentai IP ban cooldown and returns the wait duration in ms. */
+    internal suspend fun recordIpBan(e: IpBannedException, fromApi: Boolean): Long {
+        val count = OneDriveSyncState.cloudFavoritesIpBanCount.value + 1
+        val waitMs = IpBanPolicy.cooldownMillis(e.message, count)
+        val resumeAt = now() + waitMs
+        OneDriveSyncState.withMutableSnapshot {
+            it[OneDriveSyncState.cloudFavoritesWorkError] = e.message ?: e.toString()
+            it[OneDriveSyncState.cloudFavoritesIpBanUntil] = resumeAt
+            it[OneDriveSyncState.cloudFavoritesIpBanCount] = count
+            it[OneDriveSyncState.cloudFavoritesIpBanApi] = fromApi
+        }
+        return waitMs
+    }
+
+    private fun isApiIpBanned(): Boolean = OneDriveSyncState.cloudFavoritesIpBanApi.value && OneDriveSyncState.cloudFavoritesIpBanUntil.value > now()
 
     /**
      * Saves the position of the refresh and adds the galleries of its last [pages] to the known list, so the index
@@ -871,9 +905,18 @@ object FavoritesIndexSync {
             // Fork: what auto download could not do before is tried again with every sync
             AutoDownload.retry()
             runEhStep {
+                // Fork: do not scan 150k favorites or hammer api.php on every launch while an API IP ban is active
+                if (isApiIpBanned()) return@runEhStep
                 // Not shown: the sync shows its own steps
                 val progress = MutableStateFlow<StepProgress?>(null)
-                lookUpJapaneseTitles(limit = TITLE_LOOKUPS_PER_SYNC, progress = progress)
+                try {
+                    lookUpJapaneseTitles(limit = TITLE_LOOKUPS_PER_SYNC, progress = progress)
+                } catch (e: FavoritesIpBanException) {
+                    logcat(TAG, e.ban)
+                    val waitMs = recordIpBan(e.ban, fromApi = e.fromApi)
+                    enqueueCloudFavoritesWork(appCtx, policy = ExistingWorkPolicy.KEEP, delayMillis = waitMs)
+                    return@runEhStep
+                }
                 // Many favorites without a Japanese title (the first sync of a large list): the work looks them up
                 val cloud = current()
                 val local = localIndexed()
@@ -962,7 +1005,12 @@ object FavoritesIndexSync {
                 requested = true
                 progress.value = StepProgress(R.string.onedrive_sync_step_japanese_titles, i * TITLE_LOOKUP_CHUNK, missing.size, part)
                 val infos = chunk.map { BaseGalleryInfo(gid = it.gid, token = it.token) }
-                EhEngine.fillGalleryListByApi(infos)
+                try {
+                    EhEngine.fillGalleryListByApi(infos, concurrency = 1, requestDelayMillis = TITLE_LOOKUP_REQUEST_DELAY_MILLIS)
+                } catch (e: IpBannedException) {
+                    throw FavoritesIpBanException(fromApi = true, ban = e)
+                }
+                clearIpBanIfSet(fromApi = true)
                 // A gallery the API does not return (removed, for one) is not asked again: it has no title to find
                 val titles = infos.associate { it.gid to if (it.title.isNullOrEmpty()) "" else it.titleJpn.orEmpty() }
                 val defaults = infos.associate { it.gid to it.title.orEmpty() }
@@ -1086,7 +1134,7 @@ object FavoritesIndexSync {
         var listing = adoptLatest(OneDriveClient.list(SHARDS_FOLDER), report)
         var remote = listing[FavoritesExportCache.MANIFEST_FILE]
         val signedIn = Settings.hasSignedIn.value
-        val buildState = BuiltIndex(SystemClock.elapsedRealtime(), userKey(), signedIn, deviceId, deviceName, remote?.eTag)
+        val buildState = BuiltIndex(now(), userKey(), signedIn, deviceId, deviceName, remote?.eTag)
         // Fork: the version and the flag read together, so a change counted from now on keeps the index waiting
         val cleanVersion = OneDriveSync.favoritesIndexCleanVersion()
         if (cleanVersion != null && skipUnchanged(buildState, listing)) {
@@ -1142,7 +1190,7 @@ object FavoritesIndexSync {
             val uploaded = listing.keys.mapNotNullTo(HashSet()) { FavoritesExportCache.hashOf(it) }
             if (remote != null && remote.eTag == storedETag && last != null && last.sameContent(manifest) && manifest.shards.all { it.hash in uploaded }) {
                 logcat(TAG) { "Index unchanged" }
-                lastBuilt = buildState.copy(eTag = remote.eTag)
+                recordBuiltIndex(buildState.copy(at = now(), eTag = remote.eTag))
                 removeLegacyIndex()
                 return version
             }
@@ -1181,7 +1229,7 @@ object FavoritesIndexSync {
                 it[OneDriveSyncState.favoritesIndexETag] = eTag
                 it[OneDriveSyncState.favoritesIndexRemoved] = false
             }
-            lastBuilt = buildState.copy(eTag = eTag)
+            recordBuiltIndex(buildState.copy(at = now(), eTag = eTag))
             // Shards neither this manifest nor the one it replaced lists: a reader of that one may still be downloading
             // its shards, they go with the next upload. Only shards unchanged for a while: another device syncing at
             // the same time may have just uploaded one for its manifest to come. A shard a manifest lists that is gone
@@ -1209,18 +1257,38 @@ object FavoritesIndexSync {
         throw OneDrivePreconditionException()
     }
 
+    private suspend fun recordBuiltIndex(built: BuiltIndex) {
+        lastBuilt = built
+        val key = built.key() ?: return
+        OneDriveSyncState.withMutableSnapshot {
+            it[OneDriveSyncState.favoritesIndexBuiltAt] = built.at
+            it[OneDriveSyncState.favoritesIndexBuiltKey] = key
+        }
+    }
+
     /**
-     * Fork: true when the index on OneDrive is the one this process last built and nothing it is made of changed since,
-     * when no change of the local or cloud favorites waits ([OneDriveSync.favoritesIndexCleanVersion], checked by the
-     * caller): no other device wrote it, its shards are all there, and the same accounts and device name. Building it reads every favorite and writes
-     * the shards again, long with many. Built again after [REBUILD_INTERVAL_MILLIS] anyway: the gallery details of the
-     * local favorites (titles, for one) change without counting as a change of the favorites.
+     * Fork: true when the index on OneDrive is the one this device last built (including before a cold restart) and
+     * nothing it is made of changed since, when no change of the local or cloud favorites waits
+     * ([OneDriveSync.favoritesIndexCleanVersion], checked by the caller): no other device wrote it, its shards are all
+     * there, and the same accounts and device name. Building it reads every favorite and writes the shards again, long
+     * with many. Built again after [REBUILD_INTERVAL_MILLIS] anyway: the gallery details of the local favorites
+     * (titles, for one) change without counting as a change of the favorites.
      */
     private suspend fun skipUnchanged(now: BuiltIndex, listing: Map<String, RemoteItem>): Boolean {
-        val last = lastBuilt ?: return false
-        if (now.at - last.at !in 0 until REBUILD_INTERVAL_MILLIS) return false
-        if (now.copy(at = 0) != last.copy(at = 0)) return false
-        if (now.eTag == null || now.eTag != OneDriveSyncState.favoritesIndexETag.value) return false
+        val lastAt = lastBuilt?.at ?: OneDriveSyncState.favoritesIndexBuiltAt.value
+        val lastKey = lastBuilt?.key() ?: OneDriveSyncState.favoritesIndexBuiltKey.value
+        if (!IpBanPolicy.canSkipUnchangedBuild(
+                nowMillis = now.at,
+                lastBuiltAt = lastAt,
+                lastBuiltKey = lastKey,
+                currentKey = now.key(),
+                remoteETag = now.eTag,
+                storedETag = OneDriveSyncState.favoritesIndexETag.value,
+                rebuildIntervalMillis = REBUILD_INTERVAL_MILLIS,
+            )
+        ) {
+            return false
+        }
         val manifest = withContext(Dispatchers.IO) { exportCache.manifest() } ?: return false
         val uploaded = listing.keys.mapNotNullTo(HashSet()) { FavoritesExportCache.hashOf(it) }
         return manifest.shards.all { it.hash in uploaded }
@@ -1258,8 +1326,11 @@ object FavoritesIndexSync {
         }
         OneDriveSyncState.withMutableSnapshot {
             it[OneDriveSyncState.favoritesIndexETag] = null
+            it[OneDriveSyncState.favoritesIndexBuiltAt] = 0L
+            it[OneDriveSyncState.favoritesIndexBuiltKey] = null
             it[OneDriveSyncState.favoritesIndexRemoved] = true
         }
+        lastBuilt = null
         logcat(TAG) { "Index deleted" }
     }
 

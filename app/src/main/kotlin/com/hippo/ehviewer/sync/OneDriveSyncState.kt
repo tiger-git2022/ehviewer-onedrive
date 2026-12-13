@@ -37,6 +37,12 @@ object OneDriveSyncState : DataStorePreferences("onedrive_sync") {
     val exportFavoritesIndex = boolPref("export_favorites_index", true)
     val favoritesIndexETag = stringOrNullPref("favorites_index_etag")
 
+    /** Fork: epoch ms when this device last built or verified an unchanged favorites index, see FavoritesIndexSync. */
+    val favoritesIndexBuiltAt = longPref("favorites_index_built_at", 0)
+
+    /** Fork: signature (eTag, signed-in state, E-Hentai user, device) of the last clean favorites index build. */
+    val favoritesIndexBuiltKey = stringOrNullPref("favorites_index_built_key")
+
     /** The cloud favorites changed since the index was last uploaded, see OneDriveSync.markFavoritesIndexChanged. */
     val favoritesIndexDirty = boolPref("favorites_index_dirty", false)
 
@@ -51,6 +57,9 @@ object OneDriveSyncState : DataStorePreferences("onedrive_sync") {
 
     /** Fork: consecutive E-Hentai IP bans hit by CloudFavoritesWork without a successful page in between. */
     val cloudFavoritesIpBanCount = intPref("cloud_favorites_ip_ban_count", 0)
+
+    /** Fork: true when the active IP ban came from api.php (so a successful favorites.php page load must not clear it). */
+    val cloudFavoritesIpBanApi = boolPref("cloud_favorites_ip_ban_api", false)
 
     /** Fork: panda.chaika.moe failed (unreachable, too slow), not asked again before this time, see FavoritesIndexSync. */
     val pandaRetryAt = longPref("panda_retry_at", 0)

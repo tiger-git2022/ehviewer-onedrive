@@ -31,6 +31,7 @@ import java.util.concurrent.TimeUnit
 import java.util.zip.ZipInputStream
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
@@ -75,6 +76,7 @@ const val UPDATE_ON_LAUNCH = -1
 // attempts in a row that got no byte further.
 private const val DOWNLOAD_ATTEMPTS = 3
 private val STALL_TIMEOUT = 30.seconds
+private val DIRECT_PROBE_STALL_TIMEOUT = 10.seconds
 
 // Fork: a connection to GitHub's download servers can drop from megabytes to some ten kilobytes a second in the middle
 // of the file and stay there, while a new connection is fast again. When the speed over SPEED_WINDOW seconds falls
@@ -87,7 +89,23 @@ private const val FAST_ENOUGH = 1024L * 1024
 private const val MIN_ATTEMPT_SECONDS = 8
 private const val MAX_ATTEMPT_SECONDS = 64
 
+// Fork: if the custom Cloudflare proxy sustains below PROXY_MIN_SPEED after PROXY_SLOW_SECONDS (e.g. evening direct
+// congestion or VPN rules routing the custom domain direct while github.com is proxied), abort the proxy attempt and
+// resume from GitHub directly; if GitHub is unreachable (no VPN), resume on the proxy without this speed floor.
+internal object UpdateSpeedPolicy {
+    const val PROXY_MIN_SPEED = 200L * 1024
+    const val PROXY_SLOW_SECONDS = 8
+
+    fun shouldAbortSlowProxy(seconds: Int, speed: Long, slowCuts: Int): Boolean =
+        speed < PROXY_MIN_SPEED && (seconds >= PROXY_SLOW_SECONDS || slowCuts >= 1)
+
+    fun toDirectGithubUrl(url: String): String? =
+        if (url.startsWith(PROXY_GITHUB_PREFIX)) "https://github.com/" + url.removePrefix(PROXY_GITHUB_PREFIX) else null
+}
+
 private class SlowDownloadException(speed: Long) : IOException("Download slowed down to $speed B/s")
+
+private class ProxySlowException(speed: Long) : IOException("Proxy download too slow ($speed B/s)")
 
 // The best speed of a download over SPEED_WINDOW, and the cuts in a row since the speed was last at least half of it
 private class SpeedRecord {
@@ -95,15 +113,14 @@ private class SpeedRecord {
     var slowCuts = 0
 }
 
-// Fork: the update download gets its own client. It never reuses a connection (HTTP/1.1, no idle connections kept),
-// so an attempt after a slow one really opens a new connection, where the shared client (Cronet, HTTP/2) would go on
-// on the same slow one.
+// Fork: the update download gets its own client with zero idle connections kept, so an attempt after a slow one
+// opens a fresh TCP connection while still allowing HTTP/2 negotiation with Cloudflare and GitHub.
 private val updateClient by lazy {
     HttpClient(OkHttp) {
         engine {
             configureClient()
             config {
-                protocols(listOf(Protocol.HTTP_1_1))
+                protocols(listOf(Protocol.HTTP_2, Protocol.HTTP_1_1))
                 connectionPool(ConnectionPool(0, 1, TimeUnit.SECONDS))
             }
         }
@@ -156,34 +173,65 @@ object AppUpdater {
      * attempt goes on where it stopped, see [DOWNLOAD_ATTEMPTS].
      */
     suspend fun downloadUpdate(url: String, path: Path, onProgress: (done: Long, total: Long?) -> Unit = { _, _ -> }) {
-        try {
+        val directUrl = UpdateSpeedPolicy.toDirectGithubUrl(url)
+        if (directUrl == null) {
             downloadUpdateFrom(url, path, onProgress)
+            return
+        }
+        try {
+            downloadUpdateFrom(url, path, onProgress, abortIfSlowProxy = true)
         } catch (e: CancellationException) {
             throw e
-        } catch (e: Exception) {
-            if (!url.startsWith(PROXY_GITHUB_PREFIX)) throw e
+        } catch (_: ProxySlowException) {
+            // Keep already-downloaded bytes and resume from GitHub directly; if GitHub is unreachable (no VPN),
+            // return to the proxy without the slow-proxy speed floor so the download still finishes.
+            try {
+                downloadUpdateFrom(
+                    url = directUrl,
+                    path = path,
+                    onProgress = onProgress,
+                    stallTimeout = DIRECT_PROBE_STALL_TIMEOUT,
+                    failFastWithoutProgress = true,
+                )
+            } catch (directError: CancellationException) {
+                throw directError
+            } catch (_: Exception) {
+                downloadUpdateFrom(url, path, onProgress, abortIfSlowProxy = false)
+            }
+        } catch (_: Exception) {
             path.toFile().delete()
-            val directUrl = "https://github.com/" + url.removePrefix(PROXY_GITHUB_PREFIX)
             downloadUpdateFrom(directUrl, path, onProgress)
         }
     }
 
-    private suspend fun downloadUpdateFrom(url: String, path: Path, onProgress: (done: Long, total: Long?) -> Unit) {
+    private suspend fun downloadUpdateFrom(
+        url: String,
+        path: Path,
+        onProgress: (done: Long, total: Long?) -> Unit,
+        abortIfSlowProxy: Boolean = false,
+        stallTimeout: Duration = STALL_TIMEOUT,
+        failFastWithoutProgress: Boolean = false,
+    ) {
         // The fork's releases are APKs, a zip (upstream's CI artifacts) is unpacked while it downloads and starts over
         val resumable = !url.endsWith("zip")
         val file = path.toFile()
+        val initialLength = if (resumable) file.length() else 0L
         val record = SpeedRecord()
         var failures = 0
         while (true) {
             val saved = if (resumable) file.length() else 0L
             try {
-                downloadOnce(url, path, resumable, saved, record, onProgress)
+                downloadOnce(url, path, resumable, saved, record, abortIfSlowProxy, stallTimeout, onProgress)
                 return
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: ProxySlowException) {
+                throw e
             } catch (e: Exception) {
-                if (resumable && file.length() > saved) failures = 0 else failures++
-                if (failures >= DOWNLOAD_ATTEMPTS) throw e
+                val madeProgress = resumable && file.length() > saved
+                if (madeProgress) failures = 0 else failures++
+                val noInitialProgress = failFastWithoutProgress && (!resumable || file.length() <= initialLength)
+                if (noInitialProgress || failures >= DOWNLOAD_ATTEMPTS) throw e
                 // A slow connection is left for a new one right away
                 if (e !is SlowDownloadException) delay((failures + 1).seconds * 2)
             }
@@ -196,14 +244,16 @@ object AppUpdater {
         resumable: Boolean,
         saved: Long,
         record: SpeedRecord,
+        abortIfSlowProxy: Boolean,
+        stallTimeout: Duration,
         onProgress: (done: Long, total: Long?) -> Unit,
     ) = coroutineScope {
         // Bytes of this response so far, the watchdog waits again on every change
         val received = MutableStateFlow(-1L)
         val stallWatchdog = launch {
             received.collectLatest {
-                delay(STALL_TIMEOUT)
-                throw SocketTimeoutException("No data for $STALL_TIMEOUT [url=$url]")
+                delay(stallTimeout)
+                throw SocketTimeoutException("No data for $stallTimeout [url=$url]")
             }
         }
         val slowWatchdog = launch {
@@ -220,9 +270,15 @@ object AppUpdater {
                 val speed = (samples.last() - samples.first()) / SPEED_WINDOW
                 record.best = maxOf(record.best, speed)
                 if (speed >= record.best / 2) record.slowCuts = 0
+                if (abortIfSlowProxy && UpdateSpeedPolicy.shouldAbortSlowProxy(seconds, speed, record.slowCuts)) {
+                    throw ProxySlowException(speed)
+                }
                 val minSeconds = (MIN_ATTEMPT_SECONDS shl record.slowCuts).coerceAtMost(MAX_ATTEMPT_SECONDS)
                 if (seconds >= minSeconds && speed < record.best / SLOW_FRACTION && speed < FAST_ENOUGH) {
                     record.slowCuts = (record.slowCuts + 1).coerceAtMost(4)
+                    if (abortIfSlowProxy && UpdateSpeedPolicy.shouldAbortSlowProxy(seconds, speed, record.slowCuts)) {
+                        throw ProxySlowException(speed)
+                    }
                     throw SlowDownloadException(speed)
                 }
             }

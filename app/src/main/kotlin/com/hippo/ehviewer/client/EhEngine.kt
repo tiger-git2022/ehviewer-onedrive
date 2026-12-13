@@ -424,16 +424,18 @@ object EhEngine {
     }.fetchUsingAsText(String::parseAs)
 
     // Fork: not the albums of 紳士漫畫 or virtual anthology chapters in the local favorites, the history or the downloads
-    suspend fun fillGalleryListByApi(galleryInfoList: List<GalleryInfo>, referer: String? = null) = galleryInfoList.filterNot { isWnacg(it.gid) || com.hippo.ehviewer.anthology.isAnthologyChapter(it.gid) }.chunked(MAX_REQUEST_SIZE).chunked(MAX_SEQUENTIAL_REQUESTS).forEachIndexed { index, chunk ->
-        if (index != 0) {
-            delay(REQUEST_INTERVAL)
-        }
-        chunk.parMap(concurrency = API_CONCURRENCY) {
+    suspend fun fillGalleryListByApi(
+        galleryInfoList: List<GalleryInfo>,
+        referer: String? = null,
+        concurrency: Int = API_CONCURRENCY,
+        requestDelayMillis: Long = 0L,
+    ) {
+        suspend fun fetchBatch(batch: List<GalleryInfo>) {
             ehRequest(EhUrl.apiUrl, referer, EhUrl.origin) {
                 jsonBody {
                     put("method", "gdata")
                     array("gidlist") {
-                        it.forEach { info ->
+                        batch.forEach { info ->
                             addJsonArray {
                                 add(info.gid)
                                 add(info.token)
@@ -442,8 +444,26 @@ object EhEngine {
                     }
                     put("namespace", 1)
                 }
-            }.fetchUsingAsText { GalleryApiParser.parse(this, it) }
+            }.fetchUsingAsText { GalleryApiParser.parse(this, batch) }
         }
+        galleryInfoList.filterNot { isWnacg(it.gid) || com.hippo.ehviewer.anthology.isAnthologyChapter(it.gid) }
+            .chunked(MAX_REQUEST_SIZE)
+            .chunked(MAX_SEQUENTIAL_REQUESTS)
+            .forEachIndexed { index, chunk ->
+                if (index != 0) {
+                    delay(REQUEST_INTERVAL)
+                }
+                if (concurrency <= 1) {
+                    chunk.forEachIndexed { reqIndex, batch ->
+                        if (reqIndex != 0 && requestDelayMillis > 0L) {
+                            delay(requestDelayMillis)
+                        }
+                        fetchBatch(batch)
+                    }
+                } else {
+                    chunk.parMap(concurrency = concurrency) { fetchBatch(it) }
+                }
+            }
     }
 
     suspend fun voteComment(apiUid: Long, apiKey: String?, gid: Long, token: String, commentId: Long, commentVote: Int): VoteCommentResult = ehRequest(EhUrl.apiUrl, EhUrl.referer, EhUrl.origin) {

@@ -198,21 +198,21 @@ class CloudFavoritesWork(context: Context, workerParams: WorkerParameters) : Cor
                     it[OneDriveSyncState.cloudFavoritesWorkError] = null
                     it[OneDriveSyncState.cloudFavoritesIpBanUntil] = 0L
                     it[OneDriveSyncState.cloudFavoritesIpBanCount] = 0
+                    it[OneDriveSyncState.cloudFavoritesIpBanApi] = false
                 }
                 Result.success()
             } catch (e: CancellationException) {
                 throw e
+            } catch (e: FavoritesIndexSync.FavoritesIpBanException) {
+                // Fork: pause until the ban expires (keeping saved checkpoint progress) instead of burning retries
+                logcat(CLOUD_FAVORITES_WORK_NAME, e.ban)
+                val waitMs = FavoritesIndexSync.recordIpBan(e.ban, fromApi = e.fromApi)
+                enqueueCloudFavoritesWork(applicationContext, policy = ExistingWorkPolicy.APPEND_OR_REPLACE, delayMillis = waitMs)
+                Result.success()
             } catch (e: IpBannedException) {
                 // Fork: pause until the ban expires (keeping saved checkpoint progress) instead of burning retries
                 logcat(CLOUD_FAVORITES_WORK_NAME, e)
-                val count = OneDriveSyncState.cloudFavoritesIpBanCount.value + 1
-                val waitMs = IpBanPolicy.cooldownMillis(e.message, count)
-                val resumeAt = System.currentTimeMillis() + waitMs
-                OneDriveSyncState.withMutableSnapshot {
-                    it[OneDriveSyncState.cloudFavoritesWorkError] = e.message ?: e.toString()
-                    it[OneDriveSyncState.cloudFavoritesIpBanUntil] = resumeAt
-                    it[OneDriveSyncState.cloudFavoritesIpBanCount] = count
-                }
+                val waitMs = FavoritesIndexSync.recordIpBan(e, fromApi = false)
                 enqueueCloudFavoritesWork(applicationContext, policy = ExistingWorkPolicy.APPEND_OR_REPLACE, delayMillis = waitMs)
                 Result.success()
             } catch (e: Throwable) {
@@ -333,10 +333,11 @@ suspend fun resumeCloudFavoritesWork(context: Context) {
     if (!OneDriveClient.isSupported || !OneDriveSyncState.isSignedIn) return
     if (cloudFavoritesWorkInfo(context).first().running) return
     // User explicitly asked to resume (e.g. after switching proxy/IP): clear any IP ban cooldown
-    if (OneDriveSyncState.cloudFavoritesIpBanUntil.value != 0L || OneDriveSyncState.cloudFavoritesIpBanCount.value != 0) {
+    if (OneDriveSyncState.cloudFavoritesIpBanUntil.value != 0L || OneDriveSyncState.cloudFavoritesIpBanCount.value != 0 || OneDriveSyncState.cloudFavoritesIpBanApi.value) {
         OneDriveSyncState.withMutableSnapshot {
             it[OneDriveSyncState.cloudFavoritesIpBanUntil] = 0L
             it[OneDriveSyncState.cloudFavoritesIpBanCount] = 0
+            it[OneDriveSyncState.cloudFavoritesIpBanApi] = false
         }
     }
     enqueueCloudFavoritesWork(context, policy = ExistingWorkPolicy.REPLACE)

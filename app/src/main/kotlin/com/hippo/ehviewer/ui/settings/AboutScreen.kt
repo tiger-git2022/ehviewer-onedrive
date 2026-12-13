@@ -1,6 +1,7 @@
 package com.hippo.ehviewer.ui.settings
 
 import android.content.Context
+import android.os.SystemClock
 import androidx.compose.animation.AnimatedVisibilityScope
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -61,6 +62,7 @@ import com.hippo.ehviewer.util.installPackage
 import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.coroutines.cancellation.CancellationException
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.delay
@@ -192,6 +194,8 @@ suspend fun showNewVersion(release: EhRelease) {
     withUIContext { installPackage(path.toFile()) }
 }
 
+private const val UPDATE_PROGRESS_UI_INTERVAL_MS = 200L
+
 /**
  * Fork: downloads the update in a dialog showing the bytes done of the total and the speed. Cancel or back stops the
  * download, a tap outside does not.
@@ -201,11 +205,22 @@ private suspend fun awaitUpdateDownload(url: String, path: Path) = dialog<Unit> 
     var done by remember { mutableLongStateOf(0L) }
     var total by remember { mutableStateOf<Long?>(null) }
     var speed by remember { mutableStateOf<Long?>(null) }
+    val latestDone = remember { AtomicLong(0L) }
     LaunchedEffect(Unit) {
+        var lastUiUpdate = 0L
+        var lastTotal: Long? = null
         val result = runSuspendCatching {
             AppUpdater.downloadUpdate(url, path) { d, t ->
-                done = d
-                total = t
+                latestDone.set(d)
+                // Fork: throttle Compose state writes so high-frequency network chunks do not trigger constant
+                // recomposition and GC churn in the glass dialog
+                val now = SystemClock.elapsedRealtime()
+                if (t != lastTotal || (t != null && d >= t) || now - lastUiUpdate >= UPDATE_PROGRESS_UI_INTERVAL_MS) {
+                    lastUiUpdate = now
+                    lastTotal = t
+                    done = d
+                    total = t
+                }
             }
         }
         cont.resumeWith(result)
@@ -213,10 +228,10 @@ private suspend fun awaitUpdateDownload(url: String, path: Path) = dialog<Unit> 
     LaunchedEffect(Unit) {
         // Bytes of the last second. When a new attempt starts over with fewer bytes, 0 for that second, not a
         // negative speed.
-        var last = done
+        var last = latestDone.get()
         while (true) {
             delay(1.seconds)
-            val now = done
+            val now = latestDone.get()
             speed = (now - last).coerceAtLeast(0)
             last = now
         }

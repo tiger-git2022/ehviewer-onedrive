@@ -560,6 +560,8 @@ object OneDriveSync {
             it[OneDriveSyncState.accountName] = null
             // The next account is unknown: its index may need deleting if sharing stays off
             it[OneDriveSyncState.favoritesIndexETag] = null
+            it[OneDriveSyncState.favoritesIndexBuiltAt] = 0L
+            it[OneDriveSyncState.favoritesIndexBuiltKey] = null
             it[OneDriveSyncState.favoritesIndexRemoved] = false
         }
         // Fork: the next account is unknown, its export of format 1 too
@@ -593,6 +595,8 @@ object OneDriveSync {
             it[OneDriveSyncState.subscriptions] = "{}"
             it[OneDriveSyncState.downloadsDirty] = true
             it[OneDriveSyncState.favoritesIndexETag] = null
+            it[OneDriveSyncState.favoritesIndexBuiltAt] = 0L
+            it[OneDriveSyncState.favoritesIndexBuiltKey] = null
             // Another account may already hold an index to delete
             it[OneDriveSyncState.favoritesIndexRemoved] = false
         }

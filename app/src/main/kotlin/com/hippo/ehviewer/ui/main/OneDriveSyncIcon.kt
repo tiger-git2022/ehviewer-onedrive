@@ -129,6 +129,7 @@ fun OneDriveSyncIcon(onSynced: () -> Unit = {}) {
         else -> SyncIconState.NOT_SYNCED
     }
     val ipBanUntil by OneDriveSyncState.cloudFavoritesIpBanUntil.collectAsState()
+    val nextRunAt = workInfo.nextRunAt
     val context = LocalContext.current
     val runningText = when {
         syncing -> syncProgress?.let { syncProgressText(it) }
@@ -137,6 +138,10 @@ fun OneDriveSyncIcon(onSynced: () -> Unit = {}) {
         ipBanUntil > System.currentTimeMillis() -> stringResource(
             id = R.string.onedrive_sync_cloud_favorites_work_ip_banned,
             DateFormat.getTimeFormat(context).format(Date(ipBanUntil)),
+        )
+        nextRunAt != null && nextRunAt > System.currentTimeMillis() -> stringResource(
+            id = R.string.onedrive_sync_cloud_favorites_status_waiting_at,
+            DateFormat.getTimeFormat(context).format(Date(nextRunAt)),
         )
         else -> stringResource(id = R.string.onedrive_sync_cloud_favorites_work_queued)
     }
@@ -199,6 +204,7 @@ fun OneDriveSyncProgressBanner(onHeightChanged: (Int) -> Unit, modifier: Modifie
     val workInfo by remember { cloudFavoritesWorkInfo(appCtx) }.collectAsState(initial = CloudFavoritesWorkInfo())
     val export by OneDriveSyncState.exportFavoritesIndex.collectAsState()
     val ipBanUntil by OneDriveSyncState.cloudFavoritesIpBanUntil.collectAsState()
+    val nextRunAt = workInfo.nextRunAt
     val context = LocalContext.current
     val queued = export && workInfo.active
     val shown = OneDriveClient.isSupported && account != null && enabled && (syncing || working || queued)
@@ -212,6 +218,12 @@ fun OneDriveSyncProgressBanner(onHeightChanged: (Int) -> Unit, modifier: Modifie
             stringResource(
                 id = R.string.onedrive_sync_cloud_favorites_work_ip_banned,
                 DateFormat.getTimeFormat(context).format(Date(ipBanUntil)),
+            ),
+        )
+        nextRunAt != null && nextRunAt > System.currentTimeMillis() -> SyncProgressLine(
+            stringResource(
+                id = R.string.onedrive_sync_cloud_favorites_status_waiting_at,
+                DateFormat.getTimeFormat(context).format(Date(nextRunAt)),
             ),
         )
         else -> SyncProgressLine(stringResource(id = R.string.onedrive_sync_cloud_favorites_work_queued))
