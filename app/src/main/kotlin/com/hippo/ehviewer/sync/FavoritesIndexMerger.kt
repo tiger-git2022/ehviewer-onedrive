@@ -288,13 +288,12 @@ object FavoritesIndexMerger {
     ): List<IndexedGallery> {
         if (local.size >= limit) return local.take(limit)
         if (cloud.isEmpty()) return local
-        val bySlot = cloud.groupBy { it.slot }.values.map { it.iterator() }
-        val interleaved = sequence {
-            while (bySlot.any { it.hasNext() }) bySlot.forEach { if (it.hasNext()) yield(it.next()) }
-        }
-        // Two devices looking up at once start from both ends, see FavoritesIndexSync.lookUpJapaneseTitles
-        val ordered = if (fromEnd) interleaved.toList().asReversed().asSequence() else interleaved
-        return (local.asSequence() + ordered).take(limit).toList()
+        // Fork: order missing cloud titles by contiguous GID (newest/highest GIDs first when fromEnd=false, oldest/lowest
+        // GIDs first when fromEnd=true so two devices meet in the middle without colliding). Looking up 100 titles now
+        // touches ~1 GID shard instead of scattering edits across 60+ shards on every upload.
+        val ordered = if (fromEnd) cloud.sortedBy { it.gid } else cloud.sortedByDescending { it.gid }
+        val remaining = limit - local.size
+        return if (local.isEmpty()) ordered.take(remaining) else local + ordered.take(remaining)
     }
 
     /** [galleries] whose titles [cloud] still lacks: another device may have looked them up meanwhile. */

@@ -247,9 +247,19 @@ class FavoritesIndexMergerTest {
 
     @Test
     fun lookupsFromTheEndKeepLocalFavoritesFirst() {
-        val index = FavoritesIndex(galleries = listOf(gallery(1, slot = 0), gallery(2, slot = 1), gallery(3, slot = 0), gallery(4).copy(local = true)))
-        assertEquals(listOf(4L, 3L, 2L, 1L), FavoritesIndexMerger.missingJapaneseTitles(index, 10, fromEnd = true).map { it.gid })
-        assertEquals(listOf(4L, 3L), FavoritesIndexMerger.missingJapaneseTitles(index, 2, fromEnd = true).map { it.gid })
+        val index = FavoritesIndex(
+            galleries = listOf(
+                gallery(10, slot = 0),
+                gallery(30, slot = 1),
+                gallery(20, slot = 0),
+                gallery(4).copy(local = true),
+            ),
+        )
+        // Contiguous GID order: newest/highest GIDs first when fromEnd=false, oldest/lowest first when fromEnd=true
+        assertEquals(listOf(4L, 30L, 20L, 10L), FavoritesIndexMerger.missingJapaneseTitles(index, 10, fromEnd = false).map { it.gid })
+        assertEquals(listOf(4L, 30L), FavoritesIndexMerger.missingJapaneseTitles(index, 2, fromEnd = false).map { it.gid })
+        assertEquals(listOf(4L, 10L, 20L, 30L), FavoritesIndexMerger.missingJapaneseTitles(index, 10, fromEnd = true).map { it.gid })
+        assertEquals(listOf(4L, 10L), FavoritesIndexMerger.missingJapaneseTitles(index, 2, fromEnd = true).map { it.gid })
     }
 
     @Test
@@ -285,7 +295,7 @@ class FavoritesIndexMergerTest {
     }
 
     @Test
-    fun missingTitlesTakeEverySlotInTurn() {
+    fun missingTitlesFollowContiguousGidOrder() {
         val index = FavoritesIndex(
             galleries = listOf(
                 gallery(1, slot = 0),
@@ -297,8 +307,9 @@ class FavoritesIndexMergerTest {
                 gallery(7).copy(local = true),
             ),
         )
-        assertEquals(listOf(7L, 1L, 4L, 6L, 2L, 3L), FavoritesIndexMerger.missingJapaneseTitles(index, 10).map { it.gid })
-        assertEquals(listOf(7L, 1L, 4L), FavoritesIndexMerger.missingJapaneseTitles(index, 3).map { it.gid })
+        // Local favorites come first, then cloud favorites by contiguous GID descending (so a batch stays within ~1 shard)
+        assertEquals(listOf(7L, 6L, 4L, 3L, 2L, 1L), FavoritesIndexMerger.missingJapaneseTitles(index, 10).map { it.gid })
+        assertEquals(listOf(7L, 6L, 4L), FavoritesIndexMerger.missingJapaneseTitles(index, 3).map { it.gid })
     }
 
     @Test

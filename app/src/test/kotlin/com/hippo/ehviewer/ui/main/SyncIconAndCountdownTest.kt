@@ -7,7 +7,8 @@ import kotlin.test.assertTrue
 
 class SyncIconAndCountdownTest {
     @Test
-    fun waitingCloudFavoritesWorkRendersStaticWaitingStateInsteadOfRunningSpinner() {
+    fun normalSyncStatesTakePriorityOverCloudFavoritesWork() {
+        // When normal sync is clean and done, waiting cloud work shows static WAITING (0 redraws)
         assertEquals(
             SyncIconState.WAITING,
             resolveSyncIconState(
@@ -17,11 +18,13 @@ class SyncIconAndCountdownTest {
                 workRunning = false,
                 workWaiting = true,
                 changesPending = false,
-                dirty = false,
+                normalDirty = false,
+                indexDirty = true,
                 lastSyncFailed = false,
                 lastSyncTime = 1_000L,
             ),
         )
+        // When normal sync is clean and done, active cloud work shows RUNNING
         assertEquals(
             SyncIconState.RUNNING,
             resolveSyncIconState(
@@ -31,22 +34,25 @@ class SyncIconAndCountdownTest {
                 workRunning = true,
                 workWaiting = false,
                 changesPending = false,
-                dirty = false,
+                normalDirty = false,
+                indexDirty = true,
                 lastSyncFailed = false,
                 lastSyncTime = 1_000L,
             ),
         )
+        // New normal changes (countdown / dirty) immediately switch back from waiting or running cloud work to PENDING
         assertEquals(
-            SyncIconState.RUNNING,
+            SyncIconState.PENDING,
             resolveSyncIconState(
-                syncing = true,
+                syncing = false,
                 manualQueued = false,
-                working = false,
-                workRunning = false,
-                workWaiting = true,
+                working = true,
+                workRunning = true,
+                workWaiting = false,
                 changesPending = true,
-                dirty = true,
-                lastSyncFailed = true,
+                normalDirty = true,
+                indexDirty = false,
+                lastSyncFailed = false,
                 lastSyncTime = 1_000L,
             ),
         )
@@ -57,10 +63,43 @@ class SyncIconAndCountdownTest {
                 manualQueued = false,
                 working = false,
                 workRunning = false,
-                workWaiting = false,
-                changesPending = true,
-                dirty = false,
+                workWaiting = true,
+                changesPending = false,
+                normalDirty = true,
+                indexDirty = false,
                 lastSyncFailed = false,
+                lastSyncTime = 1_000L,
+            ),
+        )
+        // Failed normal sync takes priority over waiting/running cloud work
+        assertEquals(
+            SyncIconState.FAILED,
+            resolveSyncIconState(
+                syncing = false,
+                manualQueued = false,
+                working = false,
+                workRunning = false,
+                workWaiting = true,
+                changesPending = false,
+                normalDirty = false,
+                indexDirty = false,
+                lastSyncFailed = true,
+                lastSyncTime = 1_000L,
+            ),
+        )
+        // Active normal sync always shows RUNNING
+        assertEquals(
+            SyncIconState.RUNNING,
+            resolveSyncIconState(
+                syncing = true,
+                manualQueued = false,
+                working = false,
+                workRunning = false,
+                workWaiting = true,
+                changesPending = true,
+                normalDirty = true,
+                indexDirty = true,
+                lastSyncFailed = true,
                 lastSyncTime = 1_000L,
             ),
         )

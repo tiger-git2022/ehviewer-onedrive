@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.util.lerp
 import com.ehviewer.core.ui.util.animateFloatMergeOneWayPredictiveBackAsState
+import kotlin.math.abs
 import kotlin.math.roundToInt
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
@@ -76,6 +77,19 @@ class DrawerState2(initialValue: DrawerValue) {
      */
     val isClosed: Boolean
         get() = currentValue == DrawerValue.Closed
+
+    /**
+     * Fork: true while the drawer is settled completely off-screen (not open, not animating, and not dragged away from
+     * its closed anchor). Used to skip off-screen Liquid Glass backdrop recording and edgeGlass shaders during normal
+     * browsing/scrolling.
+     */
+    val isClosedAndIdle: Boolean
+        get() {
+            if (currentValue != DrawerValue.Closed || isAnimationRunning) return false
+            val closedPosition = anchoredDraggableState.anchors.positionOf(DrawerValue.Closed)
+            val offset = anchoredDraggableState.offset
+            return offset.isNaN() || closedPosition.isNaN() || abs(offset - closedPosition) < 0.5f
+        }
 
     /**
      * The current value of the state.

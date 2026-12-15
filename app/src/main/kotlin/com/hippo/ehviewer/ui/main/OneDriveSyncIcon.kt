@@ -90,9 +90,9 @@ private fun favoritesIndexChanged(): Boolean {
 internal enum class SyncIconState { RUNNING, WAITING, PENDING, FAILED, SUCCEEDED, NOT_SYNCED }
 
 /**
- * Fork: distinguishes an actively running sync/work from a queued/waiting [CloudFavoritesWork] (e.g. IP-ban cooldown
- * or retry backoff) so waiting work renders a static icon instead of spinning an indeterminate progress indicator at
- * 60–120 Hz inside the Liquid Glass search bar.
+ * Fork: prioritizes normal OneDrive sync (active, pending/dirty, failed, or never synced) above background
+ * [CloudFavoritesWork]. Only once normal sync is clean and up-to-date does the toolbar surface the cloud-favorites
+ * task (active ring or static waiting icon); any new normal change switches the toolbar back immediately.
  */
 internal fun resolveSyncIconState(
     syncing: Boolean,
@@ -101,18 +101,21 @@ internal fun resolveSyncIconState(
     workRunning: Boolean,
     workWaiting: Boolean,
     changesPending: Boolean,
-    dirty: Boolean,
+    normalDirty: Boolean,
+    indexDirty: Boolean,
     lastSyncFailed: Boolean,
     lastSyncTime: Long,
 ): SyncIconState = when {
-    syncing || manualQueued || working || workRunning -> SyncIconState.RUNNING
-    workWaiting -> SyncIconState.WAITING
+    syncing || manualQueued -> SyncIconState.RUNNING
     changesPending -> SyncIconState.PENDING
+    normalDirty && lastSyncTime > 0 -> SyncIconState.PENDING
     lastSyncFailed && lastSyncTime > 0 -> SyncIconState.FAILED
     // Before the first sync everything is to upload: "not synced" says it better
-    dirty && lastSyncTime > 0 -> SyncIconState.PENDING
-    lastSyncTime > 0 -> SyncIconState.SUCCEEDED
-    else -> SyncIconState.NOT_SYNCED
+    lastSyncTime <= 0 -> SyncIconState.NOT_SYNCED
+    working || workRunning -> SyncIconState.RUNNING
+    workWaiting -> SyncIconState.WAITING
+    indexDirty -> SyncIconState.PENDING
+    else -> SyncIconState.SUCCEEDED
 }
 
 /**
@@ -143,10 +146,11 @@ fun OneDriveSyncIcon(onSynced: () -> Unit = {}) {
     val lastSyncTime by OneDriveSyncState.lastSyncTime.collectAsState()
     val lastSyncFailed by OneDriveSyncState.lastSyncFailed.collectAsState()
     // Local changes not synced yet, also when no sync is scheduled for them (sync on change turned off)
-    val dirty = SyncCategory.entries.filter { it.automatic }.map { category ->
+    val normalDirty = SyncCategory.entries.filter { it.automatic }.map { category ->
         val changed by OneDriveSyncState.dirty(category).collectAsState()
         changed && OneDriveSyncState.isEnabled(category)
-    }.any { it } || favoritesIndexChanged()
+    }.any { it }
+    val indexDirty = favoritesIndexChanged()
     val state = resolveSyncIconState(
         syncing = syncing,
         manualQueued = manualQueued,
@@ -154,7 +158,8 @@ fun OneDriveSyncIcon(onSynced: () -> Unit = {}) {
         workRunning = workRunning,
         workWaiting = workWaiting,
         changesPending = changesPending,
-        dirty = dirty,
+        normalDirty = normalDirty,
+        indexDirty = indexDirty,
         lastSyncFailed = lastSyncFailed,
         lastSyncTime = lastSyncTime,
     )
@@ -190,13 +195,14 @@ fun OneDriveSyncIcon(onSynced: () -> Unit = {}) {
     IconButton(
         onClick = {
             launch {
-                when {
-                    syncing || manualQueued || working || workRunning -> snackbar(description)
-                    // Waiting to go on: it goes on now, in the foreground
-                    workWaiting -> {
+                when (state) {
+                    SyncIconState.RUNNING -> snackbar(description)
+                    // Normal sync is already clean: waiting cloud-favorites task resumes in the foreground
+                    SyncIconState.WAITING -> {
                         resumeCloudFavoritesWork(appCtx)
                         snackbar(appCtx.getString(R.string.onedrive_sync_cloud_favorites_resumed))
                     }
+                    // Pending, failed, not synced, or succeeded: always trigger normal OneDrive sync
                     else -> {
                         val result = OneDriveSync.syncManually()
                         onSynced()

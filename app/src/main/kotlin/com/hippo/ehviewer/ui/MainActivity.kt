@@ -81,6 +81,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.currentCompositeKeyHashCode
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
@@ -412,10 +413,16 @@ class MainActivity : AppCompatActivity() {
                         )
                     },
                 ) {
-                    // Fork: both drawers as liquid glass refracting the pages, see LiquidGlass.kt
+                    // Fork: both drawers as liquid glass refracting the pages, see LiquidGlass.kt. Skip off-screen
+                    // edgeGlass shaders and root pagesBackdrop recording while both drawers are closed and no global
+                    // dialog is shown, cutting daily scrolling GPU overhead
                     val pagesBackdrop = rememberGlassBackdrop()
                     SideEffect { globalDialogState.backdrop = pagesBackdrop }
                     val drawerGlass = rememberLiquidGlass(pagesBackdrop)
+                    val leftDrawerActive by remember { derivedStateOf { !navDrawerState.isClosedAndIdle } }
+                    val recordPagesBackdrop by remember {
+                        derivedStateOf { !navDrawerState.isClosedAndIdle || !sideSheetState.isClosedAndIdle || globalDialogState.value != null }
+                    }
                     val drawerColor = DrawerDefaults.modalContainerColor
                     // Fork: rounded toward the page; with glass, the side along the screen border melts into the screen
                     val drawerShape = if (drawerGlass != null) RoundedCornerShape(topEnd = GLASS_SHEET_CORNER, bottomEnd = GLASS_SHEET_CORNER) else DrawerDefaults.shape
@@ -425,7 +432,7 @@ class MainActivity : AppCompatActivity() {
                         drawerContent = {
                             ModalDrawerSheet(
                                 modifier = Modifier.widthIn(max = (configuration.screenWidthDp - 56).dp)
-                                    .edgeGlass(drawerGlass, GlassEdge.End, drawerColor.copy(alpha = GLASS_SHEET_TINT), GlassStyle.Sheet, GLASS_SHEET_CORNER),
+                                    .edgeGlass(drawerGlass.takeIf { leftDrawerActive }, GlassEdge.End, drawerColor.copy(alpha = GLASS_SHEET_TINT), GlassStyle.Sheet, GLASS_SHEET_CORNER),
                                 drawerShape = drawerShape,
                                 drawerContainerColor = if (drawerGlass != null) Color.Transparent else drawerColor,
                                 drawerContentColor = MaterialTheme.colorScheme.contentColorFor(drawerColor),
@@ -485,7 +492,7 @@ class MainActivity : AppCompatActivity() {
                                 enabled = drawerEnabled,
                                 closeDescription = stringResource(R.string.drawer_close),
                             ) {
-                                SharedTransitionLayout(modifier = Modifier.glassContent(pagesBackdrop)) {
+                                SharedTransitionLayout(modifier = Modifier.glassContent(pagesBackdrop.takeIf { recordPagesBackdrop })) {
                                     CompositionLocalProvider(LocalSharedTransitionScope provides this) {
                                         val start = when {
                                             needSignIn -> SignInScreenDestination

@@ -18,6 +18,8 @@ import androidx.compose.material3.contentColorFor
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.snapshots.SnapshotStateList
@@ -53,8 +55,9 @@ fun MutableSideSheet(
     val sheet = remember { mutableStateListOf<Sheet>() }
     val f = sheet.firstOrNull()
     val width = with(LocalDensity.current) { LocalWindowInfo.current.containerSize.width.toDp() }
-    // Fork: liquid glass from the app, see FloatingGlass
+    // Fork: liquid glass from the app, see FloatingGlass. Skip off-screen edgeGlass while closed and idle
     val glass = LocalSideSheetGlass.current
+    val sheetActive by remember(drawerState) { derivedStateOf { !drawerState.isClosedAndIdle } }
     val sheetColor = DrawerDefaults.modalContainerColor
     // Fork: with glass, rounded toward the page, the side along the screen border melts into the screen
     val shape = if (glass != null) GlassSheetShape else ShapeDefaults.Large.copy(topEnd = CornerSize(0), bottomEnd = CornerSize(0))
@@ -63,7 +66,7 @@ fun MutableSideSheet(
             drawerContent = {
                 if (f != null) {
                     ModalDrawerSheet(
-                        modifier = Modifier.widthIn(max = width - 112.dp).edgeGlass(glass, GlassEdge.Start, sheetColor.copy(alpha = GLASS_SHEET_TINT), GlassStyle.Sheet, GLASS_SHEET_CORNER),
+                        modifier = Modifier.widthIn(max = width - 112.dp).edgeGlass(glass.takeIf { sheetActive }, GlassEdge.Start, sheetColor.copy(alpha = GLASS_SHEET_TINT), GlassStyle.Sheet, GLASS_SHEET_CORNER),
                         drawerShape = shape,
                         drawerContainerColor = if (glass != null) Color.Transparent else sheetColor,
                         drawerContentColor = MaterialTheme.colorScheme.contentColorFor(sheetColor),
