@@ -37,6 +37,7 @@ import com.ehviewer.core.files.delete
 import com.ehviewer.core.files.find
 import com.ehviewer.core.files.toOkioPath
 import com.ehviewer.core.files.toUri
+import com.ehviewer.core.i18n.R
 import com.ehviewer.core.model.BaseGalleryInfo
 import com.ehviewer.core.model.GalleryInfo
 import com.ehviewer.core.preferences.edit
@@ -44,11 +45,13 @@ import com.ehviewer.core.util.logcat
 import com.ehviewer.core.util.mapNotNull
 import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
+import com.hippo.ehviewer.anthology.isAnthologyChapter
 import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.exception.FatalException
 import com.hippo.ehviewer.client.exception.GalleryUnavailableException
+import com.hippo.ehviewer.restore.PandaChaikaApi
 import com.hippo.ehviewer.restore.PandaChaikaDownload
 import com.hippo.ehviewer.restore.RestoredGalleries
 import com.hippo.ehviewer.spider.COMIC_INFO_FILE
@@ -62,6 +65,7 @@ import com.hippo.ehviewer.spider.readCompatFromPath
 import com.hippo.ehviewer.spider.toSimpleTags
 import com.hippo.ehviewer.sync.AutoDownload
 import com.hippo.ehviewer.util.AppConfig
+import com.hippo.ehviewer.util.displayString
 import com.hippo.ehviewer.util.insertWith
 import com.hippo.ehviewer.util.runAssertingNotMainThread
 import com.hippo.ehviewer.wnacg.WnacgDownload
@@ -81,6 +85,7 @@ import moe.tarsin.coroutines.runSuspendCatching
 import okio.Path
 import okio.Path.Companion.toOkioPath
 import okio.Path.Companion.toPath
+import splitties.init.appCtx
 
 object DownloadManager : OnSpiderListener, CoroutineScope {
     override val coroutineContext = Dispatchers.IO + Job()
@@ -210,7 +215,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
      * done in the part of the archive received; the speed and the time left as for the pages of a spider. E-Hentai is
      * asked first: one found by a search may still be there, hidden from the search by the filters of the account.
      */
-    private suspend fun startPandaChaikaDownload(info: DownloadInfo) {
+    private suspend fun startPandaChaikaDownload(info: DownloadInfo, checkEhFirst: Boolean = true) {
         mCurrentTaskLastError = null
         val pages = info.pages.coerceAtLeast(1)
         with(info) {
@@ -227,9 +232,14 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         mDownloadListener?.onStart(info)
         mutableNotifyFlow.emit(info)
         mCurrentPanda = launch {
-            val onEh = runSuspendCatching { EhEngine.getGalleryDetail(EhUrl.getGalleryDetailUrl(info.gid, info.token)) }
-                .onFailure { if (it !is GalleryUnavailableException) logcat(TAG, it) }
-                .isSuccess
+            val onEh = if (checkEhFirst) {
+                runSuspendCatching { EhEngine.getGalleryDetail(EhUrl.getGalleryDetailUrl(info.gid, info.token)) }
+                    .onFailure { if (it !is GalleryUnavailableException) logcat(TAG, it) }
+                    .getOrNull()
+                    ?.previewList?.isNotEmpty() == true
+            } else {
+                false
+            }
             if (onEh) {
                 RestoredGalleries.dismiss(info.gid)
                 mutex.withLock {
@@ -259,6 +269,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
                 throw e
             } catch (e: Throwable) {
                 logcat(TAG, e)
+                mCurrentTaskLastError = e.displayString()
                 true
             }
             if (mCurrentTask === info) {
@@ -390,6 +401,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
             }
         if (updateList.isNotEmpty()) {
             updateList.onEach {
+                RestoredGalleries.promote(it.gid)
                 it.state = DownloadInfo.STATE_WAIT
                 EhDB.putDownloadInfo(it)
                 mutableNotifyFlow.emit(it)
@@ -428,6 +440,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         }
         if (updateList.isNotEmpty()) {
             updateList.onEach {
+                RestoredGalleries.promote(it.gid)
                 it.state = DownloadInfo.STATE_WAIT
                 EhDB.putDownloadInfo(it)
                 mutableNotifyFlow.emit(it)
@@ -440,6 +453,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     suspend fun addDownload(downloadInfoList: List<DownloadInfo>) = sortMutex.withLock {
         val comparator = sortMode.comparator()
         downloadInfoList.forEach { info ->
+            RestoredGalleries.promote(info.gid)
             if (containDownloadInfo(info.gid)) return@forEach
 
             // Ensure download state
@@ -818,6 +832,45 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
             mDownloadListener?.onFatal(error)
             val stoppedGids = stopAllDownloadReturningGids()
             AutoDownload.onDownloadFatal(stoppedGids, error)
+        }
+    }
+
+    override fun onGalleryUnavailable(error: GalleryUnavailableException) {
+        launch {
+            val info = mutex.withLock {
+                val current = mCurrentTask ?: return@withLock null
+                val spider = mCurrentSpider ?: return@withLock null
+                spider.removeOnSpiderListener(this@DownloadManager)
+                SpiderQueen.releaseSpiderQueen(spider, SpiderQueen.MODE_DOWNLOAD)
+                mCurrentSpider = null
+                current
+            } ?: return@launch
+            // Fork: E-Hentai removed this gallery (e.g. synced via OneDrive / 待下载 without local restored state);
+            // fall back to PandaChika's archive instead of letting SpiderQueen fail every page with "Get pToken error".
+            mCurrentPanda = launch {
+                if (!isWnacg(info.gid) && !isAnthologyChapter(info.gid)) {
+                    val gallery = runSuspendCatching { PandaChaikaApi.gallery(info.gid) }
+                        .onFailure { logcat(TAG, it) }
+                        .getOrNull()
+                    if (gallery?.archiveUrl != null) {
+                        RestoredGalleries.restore(info.gid, gallery)
+                        mutex.withLock {
+                            if (mCurrentTask === info) {
+                                mCurrentPanda = null
+                                startPandaChaikaDownload(info, checkEhFirst = false)
+                            }
+                        }
+                        return@launch
+                    }
+                }
+                if (mCurrentTask === info) {
+                    mCurrentPanda = null
+                    mCurrentTaskLastError = error.message?.takeIf { it.isNotBlank() }
+                        ?: appCtx.getString(R.string.pandachaika_no_backup)
+                    val total = info.pages.coerceAtLeast(1)
+                    onFinish(0, 0, total, failed = true)
+                }
+            }
         }
     }
 

@@ -1,9 +1,13 @@
 package com.hippo.ehviewer.chapters
 
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.RandomAccessFile
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
 
@@ -39,5 +43,42 @@ class PandaPagesTest {
     @Test
     fun readsFullWidthSignsAsPlainOnes() {
         assertEquals(ChapterTitles.core("[フグタ家] #純愛カノジョ"), ChapterTitles.core("[フグタ家] ＃純愛カノジョ [DL版]"))
+    }
+
+    @Test
+    fun readsLocalZipIndexAndEntries() {
+        val temp = File.createTempFile("pandapages", ".zip")
+        try {
+            val storedBytes = "stored-image-data".toByteArray()
+            val deflatedBytes = "deflated-image-data-".repeat(20).toByteArray()
+            ZipOutputStream(temp.outputStream()).use { zos ->
+                val stored = ZipEntry("002.png").apply {
+                    method = ZipEntry.STORED
+                    size = storedBytes.size.toLong()
+                    compressedSize = storedBytes.size.toLong()
+                    crc = CRC32().apply { update(storedBytes) }.value
+                }
+                zos.putNextEntry(stored)
+                zos.write(storedBytes)
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("001.jpg"))
+                zos.write(deflatedBytes)
+                zos.closeEntry()
+
+                zos.putNextEntry(ZipEntry("readme.txt"))
+                zos.write("ignore".toByteArray())
+                zos.closeEntry()
+            }
+            RandomAccessFile(temp, "r").use { raf ->
+                val zip = assertNotNull(PandaPages.indexLocal(raf.channel))
+                assertEquals(temp.length(), zip.size)
+                assertEquals(listOf("001.jpg", "002.png"), zip.pages.map { it.name })
+                assertContentEquals(deflatedBytes, PandaPages.readLocal(raf.channel, zip.pages[0]))
+                assertContentEquals(storedBytes, PandaPages.readLocal(raf.channel, zip.pages[1]))
+            }
+        } finally {
+            temp.delete()
+        }
     }
 }

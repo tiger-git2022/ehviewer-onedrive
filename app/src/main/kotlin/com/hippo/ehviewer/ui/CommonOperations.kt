@@ -64,6 +64,7 @@ import com.hippo.ehviewer.download.DownloadService
 import com.hippo.ehviewer.download.downloadDir
 import com.hippo.ehviewer.download.downloadLocation
 import com.hippo.ehviewer.download.tempDownloadDir
+import com.hippo.ehviewer.restore.RestoredGalleries
 import com.hippo.ehviewer.restore.fromPandaChaika
 import com.hippo.ehviewer.todownload.ToDownload
 import com.hippo.ehviewer.ui.destinations.ReaderScreenDestination
@@ -317,6 +318,7 @@ private suspend fun doModifyFavorites(
             if (localFavorited) {
                 EhDB.removeLocalFavorites(galleryInfo)
             } else {
+                RestoredGalleries.promote(gid)
                 EhDB.putLocalFavorites(galleryInfo)
             }
             // Keep cloud favorite slot
@@ -328,6 +330,7 @@ private suspend fun doModifyFavorites(
             !localFavorited
         }
         in 0..9 -> {
+            RestoredGalleries.promote(gid)
             EhEngine.modifyFavorites(gid, token, slot, note)
             favoriteSlot = slot
             favoriteName = Settings.favCat[slot]

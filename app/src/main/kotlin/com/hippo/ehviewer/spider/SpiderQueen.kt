@@ -32,6 +32,7 @@ import com.hippo.ehviewer.client.EhUrl.getGalleryDetailUrl
 import com.hippo.ehviewer.client.EhUrl.referer
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.exception.FatalException
+import com.hippo.ehviewer.client.exception.GalleryUnavailableException
 import com.hippo.ehviewer.client.exception.IpBannedException
 import com.hippo.ehviewer.client.exception.QuotaExceededException
 import com.hippo.ehviewer.download.PartialDownloads
@@ -80,7 +81,13 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
     private var mDownloadReference = 0
 
     fun addOnSpiderListener(listener: OnSpiderListener) {
-        synchronized(mSpiderListeners) { mSpiderListeners.add(listener) }
+        val unavailable = synchronized(mSpiderListeners) {
+            mSpiderListeners.add(listener)
+            galleryUnavailableError
+        }
+        if (unavailable != null && mDownloadReference > 0) {
+            listener.onGalleryUnavailable(unavailable)
+        }
     }
 
     fun removeOnSpiderListener(listener: OnSpiderListener) {
@@ -97,6 +104,18 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
         synchronized(mSpiderListeners) {
             mSpiderListeners.forEach { it.onFatal(error) }
         }
+    }
+
+    // Fork: E-Hentai reported the gallery removed/unavailable so DownloadManager can fall back to PandaChika
+    @Volatile
+    private var galleryUnavailableError: GalleryUnavailableException? = null
+
+    private fun notifyGalleryUnavailable(error: GalleryUnavailableException) {
+        val listeners = synchronized(mSpiderListeners) {
+            if (galleryUnavailableError == null) galleryUnavailableError = error
+            mSpiderListeners.toList()
+        }
+        listeners.forEach { it.onGalleryUnavailable(error) }
     }
 
     fun notifyPageDownload(index: Int, contentLength: Long, receivedSize: Long, bytesRead: Int) {
@@ -205,6 +224,10 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
             // Update download page
             val intoDownloadMode = mode == MODE_DOWNLOAD
             if (intoDownloadMode && !downloadMode) {
+                galleryUnavailableError?.let { err ->
+                    notifyGalleryUnavailable(err)
+                    return@withLock
+                }
                 // Clear download state
                 synchronized(mPageStateLock) {
                     val temp: IntArray = pageStates
@@ -255,8 +278,16 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
             spiderInfo = readSpiderInfoFromLocal() ?: readSpiderInfoFromInternet()
             chapterSlice?.pageCount ?: spiderInfo.pages
         }.getOrElse {
+            if (it is GalleryUnavailableException) {
+                galleryUnavailableError = it
+                if (mDownloadReference > 0) notifyGalleryUnavailable(it)
+            }
             logcat(it)
             chapterSlice?.pageCount ?: galleryInfo.pages
+        }
+        if (galleryUnavailableError != null && pages <= 0) {
+            pageStates = IntArray(0)
+            return
         }
         check(pages > 0)
         pageStates = IntArray(pages)
@@ -379,6 +410,9 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
             }
             spiderInfo.pTokenMap[index]
         }.getOrElse {
+            if (it is GalleryUnavailableException) {
+                if (mDownloadReference > 0) notifyGalleryUnavailable(it)
+            }
             logcat(it)
             null
         }
@@ -397,6 +431,9 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
                 spiderInfo.pTokenMap[index]
             }
         }.getOrElse {
+            if (it is GalleryUnavailableException) {
+                if (mDownloadReference > 0) notifyGalleryUnavailable(it)
+            }
             logcat(it)
             null
         }
@@ -461,6 +498,7 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
     interface OnSpiderListener {
         fun onGetPages(pages: Int) {}
         fun onFatal(error: FatalException) {}
+        fun onGalleryUnavailable(error: GalleryUnavailableException) {}
         fun onPageDownload(index: Int, contentLength: Long, receivedSize: Long, bytesRead: Int) {}
         fun onPageSuccess(index: Int, finished: Int, downloaded: Int, total: Int) {}
         fun onPageFailure(index: Int, error: String?, finished: Int, downloaded: Int, total: Int) {}

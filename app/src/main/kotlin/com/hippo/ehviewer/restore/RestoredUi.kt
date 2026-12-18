@@ -2,13 +2,21 @@ package com.hippo.ehviewer.restore
 
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridScope
 import androidx.compose.foundation.shape.GenericShape
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
@@ -41,6 +49,7 @@ import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.ui.component.CrystalCard
+import com.hippo.ehviewer.util.FileUtils
 import com.hippo.ehviewer.wnacg.isWnacg
 
 // Fork: how a gallery restored from PandaChika shows, see RestoredGalleries
@@ -159,17 +168,65 @@ private fun DrawScope.drawPanda(color: Color) = scale(size.minDimension / 24f, p
     drawPath(PandaMouth, color, style = Stroke(0.6f, cap = StrokeCap.Round, join = StrokeJoin.Round))
 }
 
-/** In the details of a restored gallery, in place of the previews: where they come from. */
-fun LazyGridScope.restoredNote() = item(
+/** In the details of a restored gallery: shows backup note and PandaChika preview status/opt-in action. */
+fun LazyGridScope.restoredNote(
+    previewState: PandaChaikaPreviews.PreviewState = PandaChaikaPreviews.PreviewState.Unavailable,
+    onLoadPreviews: () -> Unit = {},
+) = item(
     key = "pandachaika",
     span = { GridItemSpan(maxLineSpan) },
     contentType = "pandachaika",
 ) {
     CrystalCard(modifier = Modifier.fillMaxWidth()) {
-        Text(
-            text = stringResource(R.string.pandachaika_restored_note),
-            modifier = Modifier.padding(12.dp),
-            style = MaterialTheme.typography.bodyMedium,
-        )
+        when (previewState) {
+            PandaChaikaPreviews.PreviewState.Loading -> {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(12.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Start,
+                ) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(18.dp),
+                        strokeWidth = 2.dp,
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = stringResource(R.string.pandachaika_preview_loading),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+            is PandaChaikaPreviews.PreviewState.Ready -> {
+                Text(
+                    text = stringResource(
+                        if (previewState.fromLocal) R.string.pandachaika_preview_ready_local else R.string.pandachaika_preview_ready_remote,
+                    ),
+                    modifier = Modifier.padding(12.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            is PandaChaikaPreviews.PreviewState.TooLarge -> {
+                Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                    Text(
+                        text = stringResource(
+                            R.string.pandachaika_preview_too_large,
+                            FileUtils.humanReadableByteCount(previewState.sizeBytes),
+                        ),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Spacer(modifier = Modifier.height(8.dp))
+                    FilledTonalButton(onClick = onLoadPreviews) {
+                        Text(text = stringResource(R.string.pandachaika_preview_load_action))
+                    }
+                }
+            }
+            PandaChaikaPreviews.PreviewState.Unavailable -> {
+                Text(
+                    text = stringResource(R.string.pandachaika_restored_note),
+                    modifier = Modifier.padding(12.dp),
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+        }
     }
 }

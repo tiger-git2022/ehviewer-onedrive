@@ -19,7 +19,7 @@ import io.ktor.client.statement.bodyAsChannel
 object PandaChaikaDownload {
     /** Downloads the archive of [info], telling [onProgress] the bytes in all (Long.MAX_VALUE when unknown), done, read. */
     suspend fun download(info: DownloadInfo, onProgress: suspend (total: Long, done: Long, read: Int) -> Unit) {
-        val gallery = RestoredGalleries[info.gid] ?: PandaChaikaApi.gallery(info.gid)
+        val gallery = RestoredGalleries[info.gid]?.takeIf { it.archiveUrl != null } ?: PandaChaikaApi.gallery(info.gid)
         val url = checkNotNull(gallery?.archiveUrl) { "PandaChika has no archive of ${info.gid}" }
         val dir = checkNotNull(info.downloadDir) { "No download folder" }
         dir.mkdirs()

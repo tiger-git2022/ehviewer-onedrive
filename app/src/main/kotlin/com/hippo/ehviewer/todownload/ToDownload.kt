@@ -3,6 +3,7 @@ package com.hippo.ehviewer.todownload
 import com.ehviewer.core.model.GalleryInfo
 import com.ehviewer.core.util.logcat
 import com.hippo.ehviewer.EhDB
+import com.hippo.ehviewer.restore.RestoredGalleries
 import com.hippo.ehviewer.sync.AutoDownload
 import com.hippo.ehviewer.sync.OneDriveSync
 import com.hippo.ehviewer.sync.SyncCategory
@@ -45,6 +46,7 @@ object ToDownload {
 
     /** Puts [infos] in the list, and in the local favorites when not there yet. */
     suspend fun add(infos: Collection<GalleryInfo>) {
+        infos.forEach { RestoredGalleries.promote(it.gid) }
         infos.filterNot { EhDB.containLocalFavorites(it.gid) }.forEach { EhDB.putLocalFavorites(it) }
         val now = System.currentTimeMillis()
         update { old -> old + infos.filter { (old[it.gid] ?: 0) <= 0 }.associate { it.gid to now } }

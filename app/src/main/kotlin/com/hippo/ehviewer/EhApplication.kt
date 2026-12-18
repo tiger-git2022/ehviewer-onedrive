@@ -194,6 +194,7 @@ class EhApplication : Application(), SingletonImageLoader.Factory {
             add(MergeInterceptor)
             add(DownloadThumbInterceptor)
             add(com.hippo.ehviewer.coil.AnthologyThumbInterceptor)
+            add(com.hippo.ehviewer.coil.PandaChaikaPreviewInterceptor)
             if (isAtLeastO) {
                 add(HardwareBitmapInterceptor)
             } else {

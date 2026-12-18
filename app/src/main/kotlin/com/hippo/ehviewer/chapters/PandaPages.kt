@@ -7,8 +7,10 @@ import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.readRawBytes
 import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.channels.FileChannel
 import java.util.zip.Inflater
 
 /**
@@ -19,6 +21,9 @@ import java.util.zip.Inflater
 object PandaPages {
     /** A file of a zip: [offset] that of its local header. */
     data class Entry(val name: String, val method: Int, val compressedSize: Long, val offset: Long)
+
+    /** Fork: parsed ZIP archive index: total archive [size] in bytes and ordered image [pages]. */
+    data class ZipIndex(val size: Long, val pages: List<Entry>)
 
     private const val TAIL = 65_536L
     private const val LOCAL_HEADER = 30
@@ -78,8 +83,44 @@ object PandaPages {
         header(HttpHeaders.Range, "bytes=$spec")
     }.executeSafely {
         it.status.ensureSuccess()
+        val bytes = it.readRawBytes()
         val total = it.headers[HttpHeaders.ContentRange]?.substringAfterLast('/')?.toLongOrNull()
-        it.readRawBytes() to total
+            ?: if (it.status == HttpStatusCode.OK) bytes.size.toLong() else null
+        bytes to total
+    }
+
+    /**
+     * Fork: reads only the central directory of the remote ZIP at [url] (via a 64 KiB suffix Range request) and
+     * returns its total byte size and sorted image entries; null when unreadable or containing no images.
+     */
+    suspend fun index(url: String): ZipIndex? {
+        val (tail, size) = range(url, "-$TAIL")
+        size ?: return null
+        val (cdOffset, cdSize) = centralDirectory(tail) ?: return null
+        if (cdOffset < 0 || cdSize <= 0 || cdOffset + cdSize > size) return null
+        val tailStart = size - tail.size
+        val cd = if (cdOffset >= tailStart) {
+            val start = (cdOffset - tailStart).toInt()
+            if (start + cdSize > tail.size) return null
+            tail.copyOfRange(start, start + cdSize)
+        } else {
+            range(url, "$cdOffset-${cdOffset + cdSize - 1}").first
+        }
+        val pages = pages(entries(cd))
+        return if (pages.isEmpty()) null else ZipIndex(size, pages)
+    }
+
+    /** Fork: reads the image entries of a local ZIP/CBZ archive via [FileChannel] without unpacking it. */
+    fun indexLocal(channel: FileChannel): ZipIndex? {
+        val size = channel.size()
+        if (size < 22L) return null
+        val tailSize = minOf(size, TAIL).toInt()
+        val tail = readChannelBytes(channel, size - tailSize, tailSize)
+        val (cdOffset, cdSize) = centralDirectory(tail) ?: return null
+        if (cdOffset < 0 || cdSize <= 0 || cdOffset + cdSize > size) return null
+        val cd = readChannelBytes(channel, cdOffset, cdSize)
+        val pages = pages(entries(cd))
+        return if (pages.isEmpty()) null else ZipIndex(size, pages)
     }
 
     /**
@@ -87,19 +128,10 @@ object PandaPages {
      * indices to take), [onPage] told after each. Null when it is not a zip read this way.
      */
     suspend fun sample(url: String, pick: (Int) -> List<Int>, onPage: (Int) -> Unit): Pair<Int, List<Pair<Int, ByteArray>>>? {
-        val (tail, size) = range(url, "-$TAIL")
-        size ?: return null
-        val (cdOffset, cdSize) = centralDirectory(tail) ?: return null
-        val tailStart = size - tail.size
-        val cd = if (cdOffset >= tailStart) {
-            tail.copyOfRange((cdOffset - tailStart).toInt(), (cdOffset - tailStart).toInt() + cdSize)
-        } else {
-            range(url, "$cdOffset-${cdOffset + cdSize - 1}").first
-        }
-        val pages = pages(entries(cd))
-        if (pages.isEmpty()) return null
+        val zip = index(url) ?: return null
+        val pages = zip.pages
         val taken = pick(pages.size).mapIndexedNotNull { done, index ->
-            val bytes = runCatching { read(url, pages[index]) }.getOrNull()
+            val bytes = runCatching { read(url, pages[index], zip.size) }.getOrNull()
             onPage(done + 1)
             bytes?.let { index to it }
         }
@@ -107,20 +139,63 @@ object PandaPages {
     }
 
     /** The bytes of the file [entry] of the zip at [url], uncompressed. */
-    private suspend fun read(url: String, entry: Entry): ByteArray? {
-        val end = entry.offset + LOCAL_HEADER + entry.name.toByteArray().size + MAX_LOCAL_EXTRA + entry.compressedSize - 1
+    suspend fun read(url: String, entry: Entry, fileSize: Long? = null): ByteArray? {
+        val rawEnd = entry.offset + LOCAL_HEADER + entry.name.toByteArray().size + MAX_LOCAL_EXTRA + entry.compressedSize - 1
+        val end = if (fileSize != null && fileSize > 0) rawEnd.coerceAtMost(fileSize - 1) else rawEnd
+        if (end < entry.offset) return null
         val (bytes, _) = range(url, "${entry.offset}-$end")
-        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        if (bytes.size < LOCAL_HEADER || buffer.getInt(0) != 0x04034b50) return null
-        val start = LOCAL_HEADER + (buffer.getShort(26).toInt() and 0xffff) + (buffer.getShort(28).toInt() and 0xffff)
-        val stop = start + entry.compressedSize.toInt()
-        if (stop > bytes.size) return null
-        val data = bytes.copyOfRange(start, stop)
-        return when (entry.method) {
-            0 -> data
-            8 -> inflate(data)
-            else -> null
+        val header = parseLocalHeader(bytes) ?: return null
+        val stop = header.dataStart + entry.compressedSize.toInt()
+        val payload = if (stop <= bytes.size) {
+            bytes.copyOfRange(header.dataStart, stop)
+        } else {
+            // Local extra field exceeded MAX_LOCAL_EXTRA: fetch the exact compressed payload range once
+            val payloadStart = entry.offset + header.dataStart
+            val payloadEnd = payloadStart + entry.compressedSize - 1
+            val exact = range(url, "$payloadStart-$payloadEnd").first
+            if (exact.size < entry.compressedSize.toInt()) return null
+            exact.copyOfRange(0, entry.compressedSize.toInt())
         }
+        return decompress(entry.method, payload)
+    }
+
+    /** Fork: reads and decompresses [entry] from a local ZIP/CBZ [channel]. */
+    fun readLocal(channel: FileChannel, entry: Entry): ByteArray? {
+        val headerBytes = readChannelBytes(channel, entry.offset, LOCAL_HEADER)
+        val header = parseLocalHeader(headerBytes) ?: return null
+        val compressedSize = entry.compressedSize.toInt()
+        if (compressedSize <= 0) return null
+        val payload = readChannelBytes(channel, entry.offset + header.dataStart, compressedSize)
+        if (payload.size < compressedSize) return null
+        return decompress(entry.method, payload)
+    }
+
+    private data class LocalHeader(val dataStart: Int)
+
+    private fun parseLocalHeader(bytes: ByteArray): LocalHeader? {
+        if (bytes.size < LOCAL_HEADER) return null
+        val buffer = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        if (buffer.getInt(0) != 0x04034b50) return null
+        val nameLen = buffer.getShort(26).toInt() and 0xffff
+        val extraLen = buffer.getShort(28).toInt() and 0xffff
+        return LocalHeader(LOCAL_HEADER + nameLen + extraLen)
+    }
+
+    private fun decompress(method: Int, data: ByteArray): ByteArray? = when (method) {
+        0 -> data
+        8 -> inflate(data)
+        else -> null
+    }
+
+    private fun readChannelBytes(channel: FileChannel, position: Long, length: Int): ByteArray {
+        val buffer = ByteBuffer.allocate(length)
+        var offset = position
+        while (buffer.hasRemaining()) {
+            val read = channel.read(buffer, offset)
+            if (read <= 0) break
+            offset += read
+        }
+        return if (buffer.position() == length) buffer.array() else buffer.array().copyOf(buffer.position())
     }
 
     private fun inflate(data: ByteArray): ByteArray {

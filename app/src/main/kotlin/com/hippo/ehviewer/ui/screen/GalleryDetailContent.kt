@@ -130,6 +130,7 @@ import com.hippo.ehviewer.collectAsState
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.ktbuilder.executeIn
 import com.hippo.ehviewer.ktbuilder.imageRequest
+import com.hippo.ehviewer.restore.PandaChaikaPreviews
 import com.hippo.ehviewer.restore.isRestored
 import com.hippo.ehviewer.restore.restoredNote
 import com.hippo.ehviewer.sync.MihonSearch
@@ -310,8 +311,49 @@ fun GalleryDetailContent(
         }
     }
 
-    // Fork: a gallery restored from PandaChika has no previews
-    val previews = galleryDetail?.takeIf { it.previewList.isNotEmpty() }?.collectPreviewItems()
+    // Fork: galleries restored from PandaChika load previews from local archive or on-demand HTTP Range (auto <= 50 MB)
+    val isRestoredDetail = galleryDetail != null && galleryDetail.isRestored
+    val isDownloaded = downloadState == DownloadInfo.STATE_FINISH
+    var forcePandaPreviews by rememberSaveable(galleryInfo.gid) { mutableStateOf(false) }
+    val pandaPreviewState by produceState<PandaChaikaPreviews.PreviewState>(
+        initialValue = PandaChaikaPreviews.PreviewState.Loading,
+        galleryDetail?.gid,
+        isRestoredDetail,
+        isDownloaded,
+        forcePandaPreviews,
+    ) {
+        if (!isRestoredDetail) {
+            value = PandaChaikaPreviews.PreviewState.Unavailable
+            return@produceState
+        }
+        value = PandaChaikaPreviews.PreviewState.Loading
+        value = PandaChaikaPreviews.loadPreviews(galleryDetail.gid, allowLarge = forcePandaPreviews)
+    }
+    val pandaReady = pandaPreviewState as? PandaChaikaPreviews.PreviewState.Ready
+    val previewDetail = remember(galleryDetail, pandaReady) {
+        when {
+            galleryDetail == null -> null
+            galleryDetail.isRestored && pandaReady != null -> galleryDetail.copy(previewList = pandaReady.previews)
+            else -> galleryDetail
+        }
+    }
+    val previews = previewDetail?.takeIf { it.previewList.isNotEmpty() }?.collectPreviewItems(
+        totalPages = if (previewDetail.isRestored && pandaReady != null) pandaReady.previews.size else previewDetail.pages,
+    )
+    val downloadActionText = stringResource(R.string.download)
+    val onPreviewClick: (Int) -> Unit = { page ->
+        if (galleryDetail != null && galleryDetail.isRestored && downloadState != DownloadInfo.STATE_FINISH) {
+            launch {
+                val result = snackbar(downloadFirst, downloadActionText, true)
+                if (result == SnackbarResult.ActionPerformed) {
+                    onDownloadButtonClick()
+                }
+            }
+        } else if (galleryDetail != null) {
+            navToReader(galleryDetail.galleryInfo, page)
+        }
+    }
+    val pandaPrefetchDistance = if (pandaReady?.fromLocal == true) 4 else 1
     when {
         !windowSizeClass.isExpanded -> FastScrollLazyVerticalGrid(
             columns = GridCells.Fixed(thumbColumns),
@@ -373,9 +415,17 @@ fun GalleryDetailContent(
                     }
                 }
             }
-            if (galleryDetail != null && galleryDetail.isRestored) restoredNote()
-            if (galleryDetail != null && previews != null) {
-                galleryPreview(galleryDetail, previews, previewRefetcher) { navToReader(galleryDetail.galleryInfo, it) }
+            if (galleryDetail != null && galleryDetail.isRestored) {
+                restoredNote(pandaPreviewState, onLoadPreviews = { forcePandaPreviews = true })
+            }
+            if (previewDetail != null && previews != null) {
+                galleryPreview(
+                    detail = previewDetail,
+                    data = previews,
+                    refetcher = previewRefetcher,
+                    prefetchDistance = if (previewDetail.isRestored) pandaPrefetchDistance else null,
+                    onClick = onPreviewClick,
+                )
             }
         }
         else -> FastScrollLazyVerticalGrid(
@@ -445,9 +495,17 @@ fun GalleryDetailContent(
                     }
                 }
             }
-            if (galleryDetail != null && galleryDetail.isRestored) restoredNote()
-            if (galleryDetail != null && previews != null) {
-                galleryPreview(galleryDetail, previews, previewRefetcher) { navToReader(galleryDetail.galleryInfo, it) }
+            if (galleryDetail != null && galleryDetail.isRestored) {
+                restoredNote(pandaPreviewState, onLoadPreviews = { forcePandaPreviews = true })
+            }
+            if (previewDetail != null && previews != null) {
+                galleryPreview(
+                    detail = previewDetail,
+                    data = previews,
+                    refetcher = previewRefetcher,
+                    prefetchDistance = if (previewDetail.isRestored) pandaPrefetchDistance else null,
+                    onClick = onPreviewClick,
+                )
             }
         }
     }
@@ -1074,9 +1132,9 @@ private fun List<GalleryTagGroup>.artistTag() = find { (ns, _) -> ns == TagNames
 
 @Composable
 context(_: Context)
-private fun GalleryDetail.collectPreviewItems() = rememberInVM(previewList) {
+private fun GalleryDetail.collectPreviewItems(totalPages: Int = pages) = rememberInVM(previewList to totalPages) {
     val pageSize = previewList.size
-    val pages = pages
+    val pages = totalPages
     val previewPagesMap = previewList.associateBy { it.position } as MutableMap
     Pager(
         PagingConfig(
@@ -1102,7 +1160,7 @@ private fun GalleryDetail.collectPreviewItems() = rememberInVM(previewList) {
                             EhEngine.getPreviewList(url).previews
                         }.flattenForEach {
                             previewPagesMap[it.position] = it
-                            if (Settings.preloadThumbAggressively.value) {
+                            if (Settings.preloadThumbAggressively.value && !isRestored) {
                                 imageRequest(it) { justDownload() }.executeIn(viewModelScope)
                             }
                         }
@@ -1122,8 +1180,15 @@ private fun GalleryDetail.collectPreviewItems() = rememberInVM(previewList) {
 }.collectAsLazyPagingItems()
 
 context(_: Context)
-private fun LazyGridScope.galleryPreview(detail: GalleryDetail, data: LazyPagingItems<GalleryPreview>, refetcher: PreviewRefetcher?, onClick: (Int) -> Unit) {
+private fun LazyGridScope.galleryPreview(
+    detail: GalleryDetail,
+    data: LazyPagingItems<GalleryPreview>,
+    refetcher: PreviewRefetcher?,
+    prefetchDistance: Int? = null,
+    onClick: (Int) -> Unit,
+) {
     val isV2Thumb = detail.previewList.first() is V2GalleryPreview
+    val distance = prefetchDistance ?: if (isV2Thumb) 20 else 6
     items(
         count = data.itemCount,
         key = data.itemKey(key = { item -> item.position }),
@@ -1131,7 +1196,7 @@ private fun LazyGridScope.galleryPreview(detail: GalleryDetail, data: LazyPaging
     ) { index ->
         val item = data[index]
         EhPreviewItem(item, index, refetcher) { onClick(index) }
-        PrefetchAround(data, index, if (isV2Thumb) 20 else 6) { imageRequest(it) }
+        PrefetchAround(data, index, distance) { imageRequest(it) }
     }
 }
 

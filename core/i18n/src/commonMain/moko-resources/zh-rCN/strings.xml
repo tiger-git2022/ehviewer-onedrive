@@ -827,6 +827,11 @@
     <string name="pandachaika_badge">修复</string>
     <string name="pandachaika_no_backup">PandaChika 上也没有备份</string>
     <string name="pandachaika_restored_note">此画廊已在 E-Hentai 失效，这里显示的是 PandaChika 上的备份：没有预览图，下载后可以阅读。</string>
+    <string name="pandachaika_preview_loading">此画廊已在 E-Hentai 失效，正在从 PandaChika 备份读取预览目录…</string>
+    <string name="pandachaika_preview_ready_remote">此画廊已在 E-Hentai 失效，预览图从 PandaChika 备份按页按需加载；完整阅读请先下载。</string>
+    <string name="pandachaika_preview_ready_local">此画廊已在 E-Hentai 失效，当前预览图来自已下载的本地压缩包。</string>
+    <string name="pandachaika_preview_too_large">此画廊已在 E-Hentai 失效，PandaChika 备份体积为 %1$s（超过 50 MB），未自动加载预览；下载后可阅读。</string>
+    <string name="pandachaika_preview_load_action">加载预览</string>
     <string name="pandachaika_download_first">从 PandaChika 恢复的画廊不能在线阅读，请先下载</string>
     <string name="pandachaika_in_search">搜索时同时查找 PandaChika 备份</string>
     <string name="pandachaika_in_search_summary">E-Hentai 已删除、PandaChika 有备份的画廊按发布时间显示在搜索结果中，封面带「修复」角标</string>

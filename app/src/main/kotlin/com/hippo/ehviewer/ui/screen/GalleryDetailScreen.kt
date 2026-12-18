@@ -86,7 +86,9 @@ import com.hippo.ehviewer.collectAsState
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.ktbuilder.executeIn
 import com.hippo.ehviewer.ktbuilder.imageRequest
+import com.hippo.ehviewer.restore.PandaChaikaPreviews
 import com.hippo.ehviewer.restore.RestoredGalleries
+import com.hippo.ehviewer.restore.isRestored
 import com.hippo.ehviewer.restore.restoredDetail
 import com.hippo.ehviewer.spider.SpiderDen
 import com.hippo.ehviewer.sync.MihonSearch
@@ -214,7 +216,7 @@ fun AnimatedVisibilityScope.GalleryDetailScreen(args: GalleryDetailScreenArgs, n
 
     (galleryInfo as? GalleryDetail)?.apply {
         rememberInVM(this) {
-            if (Settings.preloadThumbAggressively.value) {
+            if (Settings.preloadThumbAggressively.value && !isRestored) {
                 previewList.forEach {
                     imageRequest(it) { justDownload() }.executeIn(viewModelScope)
                 }
@@ -303,7 +305,7 @@ fun AnimatedVisibilityScope.GalleryDetailScreen(args: GalleryDetailScreenArgs, n
     var barBottom by remember { mutableFloatStateOf(0f) }
     var barHeightPx by remember { mutableIntStateOf(0) }
     // Fork: fresh links for previews that fail to load and "Refresh previews", see PreviewRefetcher
-    val previewRefetcher = (galleryInfo as? GalleryDetail)?.takeIf { it.previewList.isNotEmpty() && !it.isWnacg && !isAnthologyChapter(it.gid) }?.let { detail ->
+    val previewRefetcher = (galleryInfo as? GalleryDetail)?.takeIf { it.previewList.isNotEmpty() && !it.isWnacg && !it.isRestored && !isAnthologyChapter(it.gid) }?.let { detail ->
         rememberInVM(detail.previewList) { PreviewRefetcher(detail.gid, detail.token, detail.previewList.size, viewModelScope) }
     }
     val refreshPreviews = stringResource(id = R.string.refresh_previews)
@@ -400,6 +402,7 @@ fun AnimatedVisibilityScope.GalleryDetailScreen(args: GalleryDetailScreenArgs, n
                             BarAction(refresh, Icons.Default.Refresh) {
                                 // Invalidate cache
                                 detailCache.remove(gid)
+                                PandaChaikaPreviews.invalidate(gid)
 
                                 // Trigger recompose
                                 galleryInfo = galleryInfo?.findBaseInfo()

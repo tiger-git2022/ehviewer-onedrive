@@ -845,6 +845,11 @@
     <string name="pandachaika_badge">Restored</string>
     <string name="pandachaika_no_backup">PandaChika has no backup of it either</string>
     <string name="pandachaika_restored_note">Removed from E-Hentai. Shown from its backup on PandaChika: no previews, download it to read.</string>
+    <string name="pandachaika_preview_loading">Removed from E-Hentai. Loading preview index from PandaChika backup…</string>
+    <string name="pandachaika_preview_ready_remote">Removed from E-Hentai. Previews load on demand from the PandaChika archive; download it to read.</string>
+    <string name="pandachaika_preview_ready_local">Removed from E-Hentai. Showing previews from the downloaded PandaChika archive.</string>
+    <string name="pandachaika_preview_too_large">Removed from E-Hentai. PandaChika archive is %1$s (over 50 MB), so previews are not loaded automatically; download it to read.</string>
+    <string name="pandachaika_preview_load_action">Load previews</string>
     <string name="pandachaika_download_first">A gallery restored from PandaChika cannot be read online, download it first</string>
     <string name="pandachaika_in_search">Search PandaChika too</string>
     <string name="pandachaika_in_search_summary">Galleries E-Hentai removed and PandaChika keeps show in the search results by posted time, with a “Restored” badge</string>

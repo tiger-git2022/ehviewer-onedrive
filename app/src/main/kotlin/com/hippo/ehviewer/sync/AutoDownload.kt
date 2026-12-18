@@ -20,12 +20,14 @@ import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.data.FavListUrlBuilder
 import com.hippo.ehviewer.client.exception.CloudflareBypassException
 import com.hippo.ehviewer.client.exception.FatalException
+import com.hippo.ehviewer.client.exception.GalleryUnavailableException
 import com.hippo.ehviewer.client.exception.InsufficientGpException
 import com.hippo.ehviewer.client.exception.IpBannedException
 import com.hippo.ehviewer.client.exception.NotLoggedInException
 import com.hippo.ehviewer.client.exception.QuotaExceededException
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.DownloadService
+import com.hippo.ehviewer.restore.restoredDetail
 import com.hippo.ehviewer.spider.downloadDirname
 import com.hippo.ehviewer.todownload.ToDownload
 import com.hippo.ehviewer.util.displayString
@@ -570,7 +572,11 @@ object AutoDownload {
         fetchByApi = { list -> withContext(Dispatchers.IO) { EhEngine.fillGalleryListByApi(list) } },
         fetchDetail = { info ->
             val detail = withContext(Dispatchers.IO) {
-                EhEngine.getGalleryDetail(EhUrl.getGalleryDetailUrl(info.gid, info.token))
+                try {
+                    EhEngine.getGalleryDetail(EhUrl.getGalleryDetailUrl(info.gid, info.token))
+                } catch (e: GalleryUnavailableException) {
+                    restoredDetail(info.gid, info.token, info) ?: throw e
+                }
             }
             applyDetail(info, detail)
         },
