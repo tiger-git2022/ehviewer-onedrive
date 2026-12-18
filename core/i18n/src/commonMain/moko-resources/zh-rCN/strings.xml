@@ -830,8 +830,12 @@
     <string name="pandachaika_preview_loading">此画廊已在 E-Hentai 失效，正在从 PandaChika 备份读取预览目录…</string>
     <string name="pandachaika_preview_ready_remote">此画廊已在 E-Hentai 失效，预览图从 PandaChika 备份按页按需加载；完整阅读请先下载。</string>
     <string name="pandachaika_preview_ready_local">此画廊已在 E-Hentai 失效，当前预览图来自已下载的本地压缩包。</string>
-    <string name="pandachaika_preview_too_large">此画廊已在 E-Hentai 失效，PandaChika 备份体积为 %1$s（超过 50 MB），未自动加载预览；下载后可阅读。</string>
-    <string name="pandachaika_preview_load_action">加载预览</string>
+    <string name="pandachaika_preview_too_large">此画廊已在 E-Hentai 失效，PandaChika 备份全部 %1$d 页单图均超过 2 MB（平均 %2$s），已自动跳过预览；下载后可阅读。</string>
+    <string name="pandachaika_preview_partial_large">此画廊已在 E-Hentai 失效，预览图从 PandaChika 备份按页按需加载；其中 %1$d/%2$d 页单图超过 2 MB 已自动跳过。</string>
+    <string name="pandachaika_preview_load_action">加载大图预览</string>
+    <string name="pandachaika_preview_load_large_action">加载已跳过的大图</string>
+    <string name="pandachaika_preview_page_too_large">已跳过 %1$s</string>
+    <string name="pandachaika_preview_tap_to_load">点击加载</string>
     <string name="pandachaika_download_first">从 PandaChika 恢复的画廊不能在线阅读，请先下载</string>
     <string name="pandachaika_in_search">搜索时同时查找 PandaChika 备份</string>
     <string name="pandachaika_in_search_summary">E-Hentai 已删除、PandaChika 有备份的画廊按发布时间显示在搜索结果中，封面带「修复」角标</string>

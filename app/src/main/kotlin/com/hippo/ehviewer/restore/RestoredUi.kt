@@ -7,6 +7,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
@@ -45,10 +47,12 @@ import androidx.compose.ui.text.PlatformTextStyle
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.LineHeightStyle
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.ui.component.CrystalCard
+import com.hippo.ehviewer.ui.main.DEFAULT_RATIO
 import com.hippo.ehviewer.util.FileUtils
 import com.hippo.ehviewer.wnacg.isWnacg
 
@@ -171,6 +175,7 @@ private fun DrawScope.drawPanda(color: Color) = scale(size.minDimension / 24f, p
 /** In the details of a restored gallery: shows backup note and PandaChika preview status/opt-in action. */
 fun LazyGridScope.restoredNote(
     previewState: PandaChaikaPreviews.PreviewState = PandaChaikaPreviews.PreviewState.Unavailable,
+    remainingOversizedCount: Int = 0,
     onLoadPreviews: () -> Unit = {},
 ) = item(
     key = "pandachaika",
@@ -197,20 +202,38 @@ fun LazyGridScope.restoredNote(
                 }
             }
             is PandaChaikaPreviews.PreviewState.Ready -> {
-                Text(
-                    text = stringResource(
-                        if (previewState.fromLocal) R.string.pandachaika_preview_ready_local else R.string.pandachaika_preview_ready_remote,
-                    ),
-                    modifier = Modifier.padding(12.dp),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
+                if (!previewState.fromLocal && remainingOversizedCount > 0) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
+                        Text(
+                            text = stringResource(
+                                R.string.pandachaika_preview_partial_large,
+                                remainingOversizedCount,
+                                previewState.previews.size,
+                            ),
+                            style = MaterialTheme.typography.bodyMedium,
+                        )
+                        Spacer(modifier = Modifier.height(8.dp))
+                        FilledTonalButton(onClick = onLoadPreviews) {
+                            Text(text = stringResource(R.string.pandachaika_preview_load_large_action))
+                        }
+                    }
+                } else {
+                    Text(
+                        text = stringResource(
+                            if (previewState.fromLocal) R.string.pandachaika_preview_ready_local else R.string.pandachaika_preview_ready_remote,
+                        ),
+                        modifier = Modifier.padding(12.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
             }
-            is PandaChaikaPreviews.PreviewState.TooLarge -> {
+            is PandaChaikaPreviews.PreviewState.AllPagesTooLarge -> {
                 Column(modifier = Modifier.fillMaxWidth().padding(12.dp)) {
                     Text(
                         text = stringResource(
                             R.string.pandachaika_preview_too_large,
-                            FileUtils.humanReadableByteCount(previewState.sizeBytes),
+                            previewState.pageCount,
+                            FileUtils.humanReadableByteCount(previewState.averagePageBytes),
                         ),
                         style = MaterialTheme.typography.bodyMedium,
                     )
@@ -229,4 +252,37 @@ fun LazyGridScope.restoredNote(
             }
         }
     }
+}
+
+/** Placeholder cell in the detail preview grid for a single PandaChika image exceeding 2 MiB; tap to load on demand. */
+@Composable
+fun OversizedPandaPreviewItem(
+    position: Int,
+    sizeBytes: Long,
+    onLoadClick: () -> Unit,
+) = Column(horizontalAlignment = Alignment.CenterHorizontally) {
+    CrystalCard(
+        onClick = onLoadClick,
+        modifier = Modifier.aspectRatio(DEFAULT_RATIO),
+    ) {
+        Column(
+            modifier = Modifier.fillMaxSize().padding(8.dp),
+            verticalArrangement = Arrangement.Center,
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            Text(
+                text = stringResource(R.string.pandachaika_preview_page_too_large, FileUtils.humanReadableByteCount(sizeBytes)),
+                style = MaterialTheme.typography.labelMedium,
+                textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(4.dp))
+            Text(
+                text = stringResource(R.string.pandachaika_preview_tap_to_load),
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary,
+                textAlign = TextAlign.Center,
+            )
+        }
+    }
+    Text(text = "${position + 1}")
 }

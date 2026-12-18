@@ -128,8 +128,10 @@ import com.hippo.ehviewer.coil.PrefetchAround
 import com.hippo.ehviewer.coil.justDownload
 import com.hippo.ehviewer.collectAsState
 import com.hippo.ehviewer.download.DownloadManager
+import com.hippo.ehviewer.ktbuilder.execute
 import com.hippo.ehviewer.ktbuilder.executeIn
 import com.hippo.ehviewer.ktbuilder.imageRequest
+import com.hippo.ehviewer.restore.OversizedPandaPreviewItem
 import com.hippo.ehviewer.restore.PandaChaikaPreviews
 import com.hippo.ehviewer.restore.isRestored
 import com.hippo.ehviewer.restore.restoredNote
@@ -311,10 +313,12 @@ fun GalleryDetailContent(
         }
     }
 
-    // Fork: galleries restored from PandaChika load previews from local archive or on-demand HTTP Range (auto <= 50 MB)
+    // Fork: galleries restored from PandaChika load previews from local archive or on-demand HTTP Range
+    // (any total size; online single images > 2 MiB prompt before loading)
     val isRestoredDetail = galleryDetail != null && galleryDetail.isRestored
     val isDownloaded = downloadState == DownloadInfo.STATE_FINISH
     var forcePandaPreviews by rememberSaveable(galleryInfo.gid) { mutableStateOf(false) }
+    val allowedOversizedPages = remember(galleryInfo.gid) { mutableStateSetOf<Int>() }
     val pandaPreviewState by produceState<PandaChaikaPreviews.PreviewState>(
         initialValue = PandaChaikaPreviews.PreviewState.Loading,
         galleryDetail?.gid,
@@ -330,6 +334,9 @@ fun GalleryDetailContent(
         value = PandaChaikaPreviews.loadPreviews(galleryDetail.gid, allowLarge = forcePandaPreviews)
     }
     val pandaReady = pandaPreviewState as? PandaChaikaPreviews.PreviewState.Ready
+    val blockedOversizedPages = remember(pandaReady, allowedOversizedPages.size) {
+        pandaReady?.oversizedPages?.filterKeys { it !in allowedOversizedPages }.orEmpty()
+    }
     val previewDetail = remember(galleryDetail, pandaReady) {
         when {
             galleryDetail == null -> null
@@ -416,7 +423,11 @@ fun GalleryDetailContent(
                 }
             }
             if (galleryDetail != null && galleryDetail.isRestored) {
-                restoredNote(pandaPreviewState, onLoadPreviews = { forcePandaPreviews = true })
+                restoredNote(
+                    previewState = pandaPreviewState,
+                    remainingOversizedCount = blockedOversizedPages.size,
+                    onLoadPreviews = { forcePandaPreviews = true },
+                )
             }
             if (previewDetail != null && previews != null) {
                 galleryPreview(
@@ -424,6 +435,8 @@ fun GalleryDetailContent(
                     data = previews,
                     refetcher = previewRefetcher,
                     prefetchDistance = if (previewDetail.isRestored) pandaPrefetchDistance else null,
+                    blockedOversizedPages = if (previewDetail.isRestored) blockedOversizedPages else emptyMap(),
+                    onAllowOversizedPage = { allowedOversizedPages.add(it) },
                     onClick = onPreviewClick,
                 )
             }
@@ -496,7 +509,11 @@ fun GalleryDetailContent(
                 }
             }
             if (galleryDetail != null && galleryDetail.isRestored) {
-                restoredNote(pandaPreviewState, onLoadPreviews = { forcePandaPreviews = true })
+                restoredNote(
+                    previewState = pandaPreviewState,
+                    remainingOversizedCount = blockedOversizedPages.size,
+                    onLoadPreviews = { forcePandaPreviews = true },
+                )
             }
             if (previewDetail != null && previews != null) {
                 galleryPreview(
@@ -504,6 +521,8 @@ fun GalleryDetailContent(
                     data = previews,
                     refetcher = previewRefetcher,
                     prefetchDistance = if (previewDetail.isRestored) pandaPrefetchDistance else null,
+                    blockedOversizedPages = if (previewDetail.isRestored) blockedOversizedPages else emptyMap(),
+                    onAllowOversizedPage = { allowedOversizedPages.add(it) },
                     onClick = onPreviewClick,
                 )
             }
@@ -1185,6 +1204,8 @@ private fun LazyGridScope.galleryPreview(
     data: LazyPagingItems<GalleryPreview>,
     refetcher: PreviewRefetcher?,
     prefetchDistance: Int? = null,
+    blockedOversizedPages: Map<Int, Long> = emptyMap(),
+    onAllowOversizedPage: (Int) -> Unit = {},
     onClick: (Int) -> Unit,
 ) {
     val isV2Thumb = detail.previewList.first() is V2GalleryPreview
@@ -1194,9 +1215,29 @@ private fun LazyGridScope.galleryPreview(
         key = data.itemKey(key = { item -> item.position }),
         contentType = { "preview" },
     ) { index ->
-        val item = data[index]
-        EhPreviewItem(item, index, refetcher) { onClick(index) }
-        PrefetchAround(data, index, distance) { imageRequest(it) }
+        val oversizedBytes = blockedOversizedPages[index]
+        if (oversizedBytes != null) {
+            OversizedPandaPreviewItem(index, oversizedBytes) { onAllowOversizedPage(index) }
+        } else {
+            val item = data[index]
+            EhPreviewItem(item, index, refetcher) { onClick(index) }
+        }
+        if (blockedOversizedPages.isEmpty()) {
+            PrefetchAround(data, index, distance) { imageRequest(it) }
+        } else {
+            val beforeIdx = (index - distance).coerceAtLeast(0)
+            if (beforeIdx !in blockedOversizedPages) {
+                data.peek(beforeIdx)?.let { fetchBefore ->
+                    LaunchedEffect(fetchBefore) { imageRequest(fetchBefore).execute() }
+                }
+            }
+            val afterIdx = (index + distance).coerceAtMost(data.itemCount - 1)
+            if (afterIdx !in blockedOversizedPages) {
+                data.peek(afterIdx)?.let { fetchAhead ->
+                    LaunchedEffect(fetchAhead) { imageRequest(fetchAhead).execute() }
+                }
+            }
+        }
     }
 }
 

@@ -24,12 +24,12 @@ import okio.Path
  * Fork: on-demand preview thumbnails for galleries restored from PandaChika.
  *
  * PandaChika does not serve server-side thumbnails, only full ZIP archives that support HTTP Range requests.
- * To avoid excessive data usage on large archives while still giving convenient previews on normal manga:
+ * Regardless of total archive size, reading the ZIP central directory takes only 64 KiB:
  * - Already-downloaded archives of any size are indexed and read locally with zero network traffic.
- * - Online archives up to [MAX_AUTO_PREVIEW_BYTES] (50 MiB) automatically read only the 64 KiB ZIP central
- *   directory and fetch individual page images via HTTP Range as the user scrolls the preview grid.
- * - Larger online archives are not auto-loaded, returning [PreviewState.TooLarge] so the UI can let the user
- *   opt in manually.
+ * - Online archives always fetch the 64 KiB central directory and auto-preview every page whose compressed size is
+ *   within [MAX_AUTO_PAGE_BYTES] (2 MiB).
+ * - Online pages larger than [MAX_AUTO_PAGE_BYTES] are flagged so the UI can warn the user and let them load
+ *   either individual oversized pages or all of them on demand.
  */
 object PandaChaikaPreviews {
     private const val TAG = "PandaChaikaPreviews"
@@ -37,8 +37,8 @@ object PandaChaikaPreviews {
     const val SCHEME = "ehv-panda-preview://"
     const val TOKEN = "pandachaika"
 
-    /** Automatic online preview size cap: 50 MiB. */
-    const val MAX_AUTO_PREVIEW_BYTES = 50L * 1024 * 1024
+    /** Automatic online preview cap per single page: 2 MiB. */
+    const val MAX_AUTO_PAGE_BYTES = 2L * 1024 * 1024
 
     /** Max concurrent HTTP Range page fetches so scrolling does not flood panda.chaika.moe. */
     private const val REMOTE_CONCURRENCY = 4
@@ -47,8 +47,20 @@ object PandaChaikaPreviews {
 
     sealed interface PreviewState {
         data object Loading : PreviewState
-        data class Ready(val previews: List<GalleryPreview>, val fromLocal: Boolean) : PreviewState
-        data class TooLarge(val sizeBytes: Long) : PreviewState
+
+        /**
+         * [previews] lists every page in the archive. [oversizedPages] maps page index -> compressed byte size for
+         * online pages exceeding [MAX_AUTO_PAGE_BYTES] (always empty when [fromLocal] is true or the user opted in).
+         */
+        data class Ready(
+            val previews: List<GalleryPreview>,
+            val fromLocal: Boolean,
+            val oversizedPages: Map<Int, Long> = emptyMap(),
+        ) : PreviewState
+
+        /** Every page in the online archive exceeds [MAX_AUTO_PAGE_BYTES]; previews wait for user opt-in. */
+        data class AllPagesTooLarge(val pageCount: Int, val averagePageBytes: Long) : PreviewState
+
         data object Unavailable : PreviewState
     }
 
@@ -79,9 +91,35 @@ object PandaChaikaPreviews {
         V1GalleryPreview(url = previewUrl(gid, index), position = index, pToken = TOKEN)
     }
 
-    /** Whether previews should load automatically given known archive [filesize] (0 = unknown), local presence, or opt-in. */
-    fun shouldAutoLoad(filesize: Long, hasLocalArchive: Boolean, allowLarge: Boolean): Boolean =
-        hasLocalArchive || allowLarge || filesize <= 0L || filesize <= MAX_AUTO_PREVIEW_BYTES
+    /** Returns online pages exceeding [MAX_AUTO_PAGE_BYTES], or empty when reading locally or [allowLarge] is set. */
+    internal fun oversizedPagesOf(
+        entries: List<PandaPages.Entry>,
+        fromLocal: Boolean,
+        allowLarge: Boolean,
+    ): Map<Int, Long> {
+        if (fromLocal || allowLarge) return emptyMap()
+        return buildMap {
+            entries.forEachIndexed { index, entry ->
+                if (entry.compressedSize > MAX_AUTO_PAGE_BYTES) {
+                    put(index, entry.compressedSize)
+                }
+            }
+        }
+    }
+
+    internal fun buildRemoteState(gid: Long, entries: List<PandaPages.Entry>, allowLarge: Boolean): PreviewState {
+        if (entries.isEmpty()) return PreviewState.Unavailable
+        val oversized = oversizedPagesOf(entries, fromLocal = false, allowLarge = allowLarge)
+        if (!allowLarge && oversized.size == entries.size) {
+            val average = entries.sumOf { it.compressedSize } / entries.size
+            return PreviewState.AllPagesTooLarge(entries.size, average)
+        }
+        return PreviewState.Ready(
+            previews = previewListOf(gid, entries.size),
+            fromLocal = false,
+            oversizedPages = oversized,
+        )
+    }
 
     fun invalidate(gid: Long) {
         synchronized(indexCache) {
@@ -91,7 +129,8 @@ object PandaChaikaPreviews {
 
     /**
      * Resolves the preview list for restored gallery [gid].
-     * Prefers local downloaded archive if present; otherwise checks [MAX_AUTO_PREVIEW_BYTES] unless [allowLarge] is true.
+     * Prefers local downloaded archive if present; otherwise reads only the 64 KiB ZIP directory and flags any page
+     * exceeding [MAX_AUTO_PAGE_BYTES] unless [allowLarge] is true.
      */
     suspend fun loadPreviews(gid: Long, allowLarge: Boolean = false): PreviewState = withContext(Dispatchers.IO) {
         val lock = loadLocks.getOrPut(gid) { Mutex() }
@@ -112,11 +151,7 @@ object PandaChaikaPreviews {
 
             val cachedRemote = synchronized(indexCache) { indexCache[gid] as? IndexSource.Remote }
             if (cachedRemote != null) {
-                return@withLock if (allowLarge || cachedRemote.size <= MAX_AUTO_PREVIEW_BYTES) {
-                    PreviewState.Ready(previewListOf(gid, cachedRemote.pages.size), fromLocal = false)
-                } else {
-                    PreviewState.TooLarge(cachedRemote.size)
-                }
+                return@withLock buildRemoteState(gid, cachedRemote.pages, allowLarge)
             }
 
             val gallery = RestoredGalleries[gid]?.takeIf { it.archiveUrl != null }
@@ -124,11 +159,6 @@ object PandaChaikaPreviews {
                     .onFailure { logcat(TAG, it) }
                     .getOrNull()
             val url = gallery?.archiveUrl ?: return@withLock PreviewState.Unavailable
-
-            val knownSize = gallery.filesize
-            if (!shouldAutoLoad(knownSize, hasLocalArchive = false, allowLarge = allowLarge)) {
-                return@withLock PreviewState.TooLarge(knownSize)
-            }
 
             val zip = try {
                 PandaPages.index(url)
@@ -142,15 +172,11 @@ object PandaChaikaPreviews {
             synchronized(indexCache) {
                 indexCache[gid] = IndexSource.Remote(url, zip.size, zip.pages)
             }
-            if (!allowLarge && zip.size > MAX_AUTO_PREVIEW_BYTES) {
-                PreviewState.TooLarge(zip.size)
-            } else {
-                PreviewState.Ready(previewListOf(gid, zip.pages.size), fromLocal = false)
-            }
+            buildRemoteState(gid, zip.pages, allowLarge)
         }
     }
 
-    /** Reads the raw compressed/uncompressed image bytes for page [index] of [gid], preferring local archive. */
+    /** Reads the raw image bytes for page [index] of [gid], preferring local archive. */
     suspend fun readPageBytes(gid: Long, index: Int): ByteArray? = withContext(Dispatchers.IO) {
         val localArchive = DownloadManager.getDownloadInfo(gid)?.archiveFile
         if (localArchive != null) {
