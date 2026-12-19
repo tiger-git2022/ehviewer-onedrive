@@ -111,12 +111,27 @@ object CommentListing {
         return match.groupValues[1].toInt()
     }
 
-    fun isListing(text: String): Boolean {
-        val all = text.lines().map(String::trim).filter(String::isNotEmpty)
+    /**
+     * The strict test, for a whole comment: also what tells [com.hippo.ehviewer.anthology.AnthologyToc] a list of the
+     * chapters to split an anthology by, so it is kept as it was. Translation uses [listingLines] besides.
+     */
+    fun isListing(text: String): Boolean = strictStart(text.lines()) != null
+
+    /**
+     * Where in [lines] the list of [isListing] starts: at its heading, or the first line when it has none; null when the
+     * comment is no such list. What is above the heading (a remark, the title) is translated.
+     */
+    internal fun strictStart(lines: List<String>): Int? {
+        val all = lines.withIndex().map { it.index to it.value.trim() }.filter { it.second.isNotEmpty() }
         // With a heading, the title, the cover artist and the like above it are not counted
-        val heading = all.indexOfFirst { headingRegex.matches(it) }
-        val lines = if (heading >= 0) all.drop(heading + 1) else all
-        val minEntries = if (heading >= 0) MIN_ENTRIES_UNDER_HEADING else MIN_ENTRIES
+        val heading = all.indexOfFirst { headingRegex.matches(it.second) }
+        val listed = (if (heading >= 0) all.drop(heading + 1) else all).map { it.second }
+        if (!isStrictList(listed, heading >= 0)) return null
+        return if (heading >= 0) all[heading].first else 0
+    }
+
+    private fun isStrictList(lines: List<String>, underHeading: Boolean): Boolean {
+        val minEntries = if (underHeading) MIN_ENTRIES_UNDER_HEADING else MIN_ENTRIES
         if (lines.size < minEntries) return false
         val pages = mutableListOf<Int>()
         var entries = 0
@@ -145,6 +160,153 @@ object CommentListing {
         val ordered = drops == 0 || (drops <= 2 && pages.size >= 5 && drops * 3 < pages.size)
         val paged = pages.size >= minEntries && ordered && pages.max() >= 20
         return leaders >= 3 || paged
+    }
+
+    // ---- Loose, for translation only: a list among other lines, written in more ways ----
+
+    private val looseHeadingRegex = Regex(
+        """^[\p{P}\p{S}\s]*(?:table of contents?|contents|index|chapters|chapter list|episodes|目次|もくじ|目次一覧|目录|目錄|收录|收錄|收录作品|收錄作品|作品目录|作品目錄|収録作品|収録内容|収録話|収録)[\p{P}\p{S}\s]*$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // "第3話 タイトル", "Chapter 2: Title", "Ch.4 Title", "#05 Title", "3話 タイトル"
+    private val chapterRegex = Regex(
+        """^(?:第\s*(\d{1,3})\s*[話话章回篇]|(?:chapter|chap\.?|ch\.?|episode|ep\.?|part|act|story|lesson|case)\s*(\d{1,3})|#\s*(\d{1,3})|(\d{1,3})\s*[話话章回])(?:\s*[-–—:：.、)）|]\s*|\s+|$)(.*)$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // "[003] Title", "【12】Title"
+    private val bracketPageRegex = Regex("""^[\[［【]\s*(?:pp?\.?\s*)?(\d{1,4})\s*[\]］】]\s*(\S.*)$""", RegexOption.IGNORE_CASE)
+
+    // The page at the end, after leaders: "タイトル／作者 …… 3", "Title ---- 12", "Title\t45", "Title    p.67"
+    private val trailingLeaderPageRegex = Regex(
+        """^(\S.*?)\s*(?:\.{2,}|…{2,}|・{2,}|·{2,}|-{2,}|－+|—+|―+|[~～]|\t|\u3000+| {2,})\s*(?:pp?\.?\s*)?(\d{1,4})\s*(?:p|頁|页|ページ)?$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // The page at the end, marked: "Title p.12", "Title P12"
+    private val trailingMarkedPageRegex = Regex("""^(\S.*?)\s+pp?\.?\s*(\d{1,4})$""", RegexOption.IGNORE_CASE)
+
+    // The page at the end, in parentheses: "Title (p.12)", "タイトル（12）", "Title (12-30)"
+    private val parenPageRegex = Regex(
+        """^(\S.*?)\s*[(（]\s*(?:pp?\.?\s*)?(\d{1,4})(?:\s*[-–~～]\s*\d{1,4})?\s*(?:p|頁|页|ページ)?\s*[)）]$""",
+        RegexOption.IGNORE_CASE,
+    )
+
+    // Leaders of dashes, tabs, wide spaces too; four dots, as "..." ends many a sentence
+    private val looseLeaderRegex = Regex("""\S\s*(?:\.{4,}|…{3,}|・{4,}|·{4,}|-{3,}|－{2,}|―{2,}|—{2,}|_{3,}|\t+|\u3000{2,}| {3,})\s*\S""")
+
+    private class Entry(val page: Int?, val chapter: Int?, val leader: Boolean, val content: String)
+
+    private fun looseEntry(line: String): Entry? {
+        if (line.isEmpty() || dateRegex.containsMatchIn(line)) return null
+        chapterRegex.matchEntire(line)?.let { m ->
+            val n = (1..4).firstNotNullOfOrNull { m.groupValues[it].toIntOrNull() }
+            return Entry(null, n, false, m.groupValues[5])
+        }
+        bracketPageRegex.matchEntire(line)?.let { return Entry(it.groupValues[1].toInt(), null, false, it.groupValues[2]) }
+        pageRegex.find(line)?.let { m ->
+            if (!urlOnlyRegex.matches(m.groupValues[2].trim())) {
+                return Entry(m.groupValues[1].toInt(), null, looseLeaderRegex.containsMatchIn(line), m.groupValues[2])
+            }
+        }
+        for (regex in listOf(trailingLeaderPageRegex, trailingMarkedPageRegex, parenPageRegex)) {
+            regex.matchEntire(line)?.let { return Entry(it.groupValues[2].toInt(), null, regex === trailingLeaderPageRegex, it.groupValues[1]) }
+        }
+        if (looseLeaderRegex.containsMatchIn(line)) return Entry(null, null, true, line)
+        return null
+    }
+
+    private fun isHeading(line: String) = headingRegex.matches(line) || looseHeadingRegex.matches(line)
+
+    // A name, a title, a credit: no question, no sentence
+    private fun looksLikeTitle(text: String): Boolean {
+        val t = text.trim()
+        if (t.isEmpty()) return true
+        if ('?' in t || '？' in t || t.length > 80) return false
+        return isTitleLike(t, cjkTitles = true)
+    }
+
+    private fun ordered(numbers: List<Int>): Boolean {
+        val drops = numbers.zipWithNext().count { (a, b) -> b < a }
+        return drops == 0 || (drops <= 2 && numbers.size >= 5 && drops * 3 < numbers.size)
+    }
+
+    // Whether the lines of a block (headings and blank lines in it) list contents
+    private fun isLooseBlock(block: List<String>): Boolean {
+        val heading = block.any { isHeading(it) }
+        val minEntries = if (heading) 2 else 3
+        val entries = ArrayList<Entry>()
+        var others = 0
+        var previousEntry = false
+        block.forEachIndexed { i, line ->
+            if (line.isEmpty() || isHeading(line)) return@forEachIndexed
+            val entry = looseEntry(line)
+            when {
+                entry != null -> entries += entry
+                // The title of the entry above, on its own line: one entry with it
+                previousEntry && looksLikeTitle(line) && block.drop(i + 1).firstOrNull(String::isNotEmpty).let { it == null || looseEntry(it) != null } -> Unit
+                else -> others++
+            }
+            previousEntry = entry != null
+        }
+        val n = entries.size
+        if (n < minEntries || n < others) return false
+        // Names and titles, not the points of a review ("1. The art is great")
+        if (entries.count { looksLikeTitle(it.content) } * 10 < n * 7) return false
+        if (entries.count { it.leader } >= (if (heading) 2 else 3)) return true
+        val chapters = entries.mapNotNull { it.chapter }
+        if (chapters.size >= minEntries && ordered(chapters)) return true
+        val pages = entries.mapNotNull { it.page }
+        if (pages.size < minEntries || !ordered(pages)) return false
+        // Pages as in a magazine, or parts numbered 1, 2, 3 under a heading or four of them at least
+        val numbered = pages.zipWithNext().all { (a, b) -> b == a + 1 } && pages.first() <= 1
+        return pages.max() >= 10 || heading || (numbered && n >= 4)
+    }
+
+    /**
+     * Which of [lines] list contents, wherever they are in the comment: a heading and its entries, the entries written
+     * with a page at the start or at the end, a chapter number, or leaders, and the short lines between them (a section,
+     * the title of the entry above). Left as they are when the rest of the comment is translated.
+     */
+    fun listingLines(lines: List<String>): BooleanArray {
+        val trimmed = lines.map(String::trim)
+        val result = BooleanArray(lines.size)
+        // The strict list from its heading down, as a whole comment it was always left as it is
+        strictStart(lines)?.let { start -> for (k in start until lines.size) result[k] = true }
+        fun nextLine(from: Int) = (from until trimmed.size).firstOrNull { trimmed[it].isNotEmpty() }
+        var i = 0
+        while (i < trimmed.size) {
+            val start = trimmed[i]
+            if (start.isEmpty() || (!isHeading(start) && looseEntry(start) == null)) {
+                i++
+                continue
+            }
+            var end = i + 1
+            var j = i + 1
+            var lastWasEntry = looseEntry(start) != null
+            while (j < trimmed.size) {
+                val s = trimmed[j]
+                if (s.isEmpty()) {
+                    j++
+                    continue
+                }
+                val entry = looseEntry(s) != null
+                val keep = entry || isHeading(s) || (
+                    s.length <= 60 && looksLikeTitle(s) &&
+                        (lastWasEntry || nextLine(j + 1)?.let { n -> n - j <= 2 && looseEntry(trimmed[n]) != null } == true)
+                    )
+                if (!keep) break
+                end = j + 1
+                lastWasEntry = entry
+                j++
+            }
+            if (isLooseBlock(trimmed.subList(i, end))) {
+                for (k in i until end) result[k] = true
+            }
+            i = end
+        }
+        return result
     }
 }
 
@@ -317,7 +479,12 @@ object CommentSeries {
 object CommentSegments {
     data class Segment(val text: String, val translate: Boolean)
 
+    /** [segments] of a comment, and whether a list of contents was found in it (and left as it is). */
+    data class Analysis(val segments: List<Segment>, val listing: Boolean)
+
     private val lowerLatinWordRegex = Regex("""\b[a-z]{2,}\b""")
+
+    private val cjkTargets = setOf(CommentScript.CHINESE, CommentScript.JAPANESE, CommentScript.KOREAN)
 
     /** True when [guess] already matches [target]'s script. */
     internal fun matchesTarget(guess: String, target: TargetLanguage): Boolean = when (target.primary) {
@@ -328,22 +495,33 @@ object CommentSegments {
 
     // A single line mixing Chinese with an actual foreign sentence ("禁止AI翻译。For one week following the timestamp...")
     // rather than short terms ("请帮忙添加Tag和修改Main Gallery Title") still needs translation
+    // Only words of a sentence count ("for", "the", "you", "is"), or romanized Japanese talking: English tags ("big
+    // breasts, sole female") or a romanized title among Chinese are names, kept
     private fun hasEmbeddedForeignSentence(line: String, target: TargetLanguage): Boolean {
-        if (target.primary !in setOf(CommentScript.CHINESE, CommentScript.JAPANESE, CommentScript.KOREAN)) return false
+        if (target.primary !in cjkTargets) return false
         val stripped = stripNonProse(bracketRegex.replace(line, " "))
-        var words = 0
-        var letters = 0
-        lowerLatinWordRegex.findAll(stripped).forEach {
-            words++
-            letters += it.value.length
-        }
-        return words >= 4 && letters >= 20
+        val words = lowerLatinWordRegex.findAll(stripped).map { it.value }.toList()
+        if (words.size < 4 || words.sumOf { it.length } < 20) return false
+        val sentenceWords = words.count { it in CommentWords.talk || it in CommentWords.englishFunction }
+        return sentenceWords >= 2 || CommentRomaji.isRomajiSentence(stripped)
+    }
+
+    /** The language of [line] by its scripts, the titles in 『』【】[]《》 left out when there is something else. */
+    internal fun guessLine(line: String): String? {
+        val outside = titleBracketRegex.replace(titleBracketRegex.replace(stripNonProse(line), " "), " ")
+        return CommentScript.guess(outside) ?: CommentScript.guess(line)
+    }
+
+    private fun lineInTarget(line: String, target: TargetLanguage): Boolean {
+        val trimmed = line.trim()
+        if (trimmed.isEmpty()) return false
+        return guessLine(trimmed)?.let { matchesTarget(it, target) } == true
     }
 
     private fun lineNeedsTranslation(line: String, target: TargetLanguage): Boolean {
         val trimmed = line.trim()
         if (trimmed.isEmpty() || CommentLinks.isLinksOnly(trimmed) || contactLineRegex.matches(trimmed)) return false
-        val guess = CommentScript.guess(trimmed) ?: return false
+        val guess = guessLine(trimmed) ?: return false
         return when (target.primary) {
             CommentScript.CHINESE -> guess != CommentScript.CHINESE || hasEmbeddedForeignSentence(trimmed, target)
             CommentScript.JAPANESE -> guess != CommentScript.JAPANESE || hasEmbeddedForeignSentence(trimmed, target)
@@ -358,9 +536,36 @@ object CommentSegments {
      * whose concatenation equals [text] exactly. Blank lines between two translatable lines stay inside the same
      * translatable block so multi-paragraph foreign comments stay a single request item.
      */
-    fun split(text: String, target: TargetLanguage): List<Segment> {
+    fun split(text: String, target: TargetLanguage, force: Boolean = false): List<Segment> = analyze(text, target, force).segments
+
+    /**
+     * As [split], and the same rules decide what is sent and what a reply is checked by (see [isTranslationInto]):
+     *  - a list of contents in the comment ([CommentListing.listingLines]) is left as it is;
+     *  - beside text in the target language or a list, a line that only names a work, a person or a group
+     *    ([isTitleLike]: "Kuzure yuku risei no hate ni", "[Circle (Artist)] Title") is left as it is, the model would
+     *    keep it anyway.
+     * [force] (the reader asked for it) sends all that is not in the target language.
+     */
+    fun analyze(text: String, target: TargetLanguage, force: Boolean = false): Analysis {
         val lines = text.split('\n')
         val needs = BooleanArray(lines.size) { i -> lineNeedsTranslation(lines[i], target) }
+        var listing = false
+        if (!force && needs.any { it }) {
+            val toc = CommentListing.listingLines(lines)
+            listing = toc.any { it }
+            if (target.primary in cjkTargets) {
+                val besideTarget = listing || lines.indices.any { i -> !toc[i] && lineInTarget(lines[i], target) }
+                for (i in lines.indices) {
+                    if (needs[i] && (toc[i] || (besideTarget && isTitleLike(lines[i], cjkTitles = listing)))) needs[i] = false
+                }
+            } else {
+                for (i in lines.indices) if (toc[i]) needs[i] = false
+            }
+        }
+        return Analysis(segmentsOf(text, lines, needs), listing)
+    }
+
+    private fun segmentsOf(text: String, lines: List<String>, needs: BooleanArray): List<Segment> {
         if (needs.none { it }) return listOf(Segment(text, translate = false))
         // Keep blank lines bridging two translatable lines inside the same translatable segment
         val inTranslate = needs.copyOf()
@@ -426,7 +631,8 @@ fun isTranslationInto(result: String, source: String, target: TargetLanguage): B
         val stripped = stripNonProse(result).trim()
         if (CommentScript.guess(stripped) == null) return true
         val tokens = tokenRegex.findAll(stripped).map { it.value }.toList()
-        if (tokens.size <= 3 && tokens.all { !hasCjk(it) && isNameLike(it) }) return true
+        // A name or two kept, but not romanized Japanese said ("Sugoi desu")
+        if (tokens.size <= 3 && tokens.all { !hasCjk(it) && isNameLike(it) } && !CommentRomaji.isRomajiSentence(stripped)) return true
     }
     // Check per translatable block too: a bilingual comment whose Chinese half stayed while its English paragraph was
     // left completely untranslated must NOT pass
@@ -478,6 +684,111 @@ internal fun stripNonProse(text: String): String {
 
 // [Chococornet (Tenro Aya)], 【...】, 「...」, 『...』, (...), （...）
 private val bracketRegex = Regex("""\[[^\[\]\n]*]|【[^【】\n]*】|「[^「」\n]*」|『[^『』\n]*』|\([^()\n]*\)|（[^（）\n]*）""")
+
+// The brackets of titles only: 「」 and () hold what someone says too
+private val titleBracketRegex = Regex("""\[[^\[\]\n]*]|【[^【】\n]*】|『[^『』\n]*』|《[^《》\n]*》|〈[^〈〉\n]*〉""")
+
+/**
+ * Fork: English words that tell a sentence from a name or a title. [talk] are the words of someone speaking ("please",
+ * "you", "is"): a title has hardly any. [englishFunction] are the small words titles have too ("of", "the");
+ * [titleFunction] adds the particles of romanized Japanese titles ("Ore no Imouto ga ...").
+ */
+internal object CommentWords {
+    val talk = setOf(
+        "i", "im", "i'm", "ive", "i've", "i'd", "i'll", "me", "my", "you", "your", "youre", "you're", "ur", "we", "our", "us",
+        "they", "their", "it's", "is", "are", "was", "were", "am", "be", "been", "isnt", "isn't", "arent", "aren't",
+        "wasnt", "wasn't", "do", "does", "did", "dont", "don't", "doesnt", "doesn't", "didnt", "didn't", "can", "cant",
+        "can't", "could", "will", "wont", "won't", "would", "should", "must", "have", "has", "had", "please", "pls", "plz",
+        "thanks", "thank", "thx", "ty", "love", "loved", "like", "liked", "want", "need", "hope", "wish", "think", "know",
+        "lol", "lmao", "omg", "wtf", "not", "so", "very", "really", "too", "just", "why", "how", "what", "when", "where",
+        "who", "this", "that", "these", "those", "there", "here", "if", "because", "but", "also", "still", "only", "more",
+        "much", "some", "any",
+    )
+
+    val englishFunction = setOf("the", "an", "of", "in", "on", "at", "for", "with", "from", "by", "and", "or", "as", "vs", "into")
+
+    private val titleFunction = englishFunction + setOf("a", "to", "x", "no", "ga", "wa", "wo", "ni", "de", "mo", "ka", "ne", "yo", "e")
+
+    private val wordRegex = Regex("""\p{L}[\p{L}\p{M}'’]*""")
+
+    /** The words in Latin letters of [text], as written. */
+    fun latinWords(text: String) = wordRegex.findAll(text).map { it.value.replace('’', '\'') }
+        .filter { w -> w.all { !it.isLetter() || it.code < 0x250 } }.toList()
+
+    fun talkCount(words: List<String>) = words.count { it.lowercase() in talk }
+
+    /** Most words, the small ones left out, capitalized: "Ore no Imouto ga Konna ni Kawaii", "Collapse". */
+    fun isTitleCase(words: List<String>): Boolean {
+        val content = words.filter { it.lowercase() !in titleFunction }
+        if (content.isEmpty()) return false
+        val capitalized = content.count { Character.isUpperCase(it.codePointAt(0)) }
+        return capitalized * 10 >= content.size * 6
+    }
+}
+
+/**
+ * Fork: Japanese written in Latin letters. Its words cut into the syllables of romanization ("ki-mo-chi", "ku-da-sa-i");
+ * English words rarely do ("the", "is", "this"). A word of talk ("desu", "kudasai", "sugoi") in lower case makes it
+ * said, to be translated; without, in a comment in the target language it is as likely a title, kept as written.
+ */
+internal object CommentRomaji {
+    private val syllables = Regex("""(?:(?:kk|ss|tt|pp|cc|tc)?(?:ch|sh|ts|[kgsztdnhbpmrwfjv])?y?[aeiouāīūēōâîûêô]+|n(?![aeiouyāīūēōâîûêô]))+""")
+
+    private val talk = setOf(
+        "desu", "desuka", "deshita", "deshou", "desho", "masu", "mashita", "masen", "kudasai", "onegai", "onegaishimasu",
+        "arigatou", "arigato", "arigatō", "gozaimasu", "sugoi", "sugee", "kawaii", "kimochi", "kimochii", "yamete", "yamero",
+        "yabai", "daisuki", "ikuzo", "hayaku", "nani", "naruhodo", "ureshii", "kakkoii", "saikou", "saiko", "saikō", "oishii",
+        "hontou", "honto", "hontō", "totemo", "motto", "ganbatte", "gambatte", "omedetou", "maji", "doushite", "iku", "ii",
+        "dame", "sou",
+    )
+
+    private fun isSyllabic(word: String) = syllables.matches(word.lowercase())
+
+    private fun words(text: String) = CommentWords.latinWords(stripNonProse(text)).filter { w -> w.none(Char::isDigit) }
+
+    /** Two words or more, nearly all syllables of romanization, no English small word among them. */
+    fun isRomaji(text: String): Boolean {
+        val words = words(text)
+        if (words.size < 2) return false
+        val lower = words.map { it.lowercase() }
+        if (lower.any { it in CommentWords.talk || it in CommentWords.englishFunction }) return false
+        val syllabic = words.count(::isSyllabic)
+        return syllabic * 100 >= words.size * 85 && words.any { it.length >= 4 && isSyllabic(it) }
+    }
+
+    /** Romanized Japanese someone says ("kimochi ii", "Sugoi desu ne", "yamete!"), not a title in capitals. */
+    fun isRomajiSentence(text: String): Boolean {
+        val words = words(text)
+        if (words.isEmpty()) return false
+        // "ii" in lower case: "II" is a number
+        if (words.none { it.lowercase() in talk && (it != "II" && it != "Ii") }) return false
+        if (words.size >= 2 && CommentWords.isTitleCase(words)) return false
+        return words.count(::isSyllabic) * 10 >= words.size * 6
+    }
+}
+
+/**
+ * Fork: whether [line] only names a work, a person or a group: in brackets, or a few words in title case ("Collapse
+ * Kuzure Yuku Risei"), or romanized Japanese without a word of talk ("kuzure yuku risei no hate ni"). Beside text in
+ * the target language it is kept as written, as the model is asked to (see [CommentTranslateApi.systemPrompt]).
+ * [cjkTitles]: in a list of contents, a short line in Chinese or Japanese without a sentence's punctuation too.
+ */
+internal fun isTitleLike(line: String, cjkTitles: Boolean = false): Boolean {
+    val stripped = stripNonProse(line).trim()
+    if (stripped.isEmpty() || '?' in stripped || '？' in stripped) return false
+    var text = stripped
+    repeat(2) { text = bracketRegex.replace(text, " ") }
+    // All in brackets
+    if (text.none(Char::isLetter)) return stripped.any(Char::isLetter) && text.length < stripped.length
+    // "！" and "♥" are in many a title, "。" ends a sentence
+    if (hasCjk(text)) return cjkTitles && stripped.length <= 60 && '。' !in stripped
+    val words = CommentWords.latinWords(text)
+    if (words.isEmpty() || words.size > 12) return false
+    if (CommentRomaji.isRomajiSentence(text)) return false
+    val talk = CommentWords.talkCount(words)
+    val titleCase = CommentWords.isTitleCase(words) && (talk == 0 || (talk == 1 && words.size >= 3))
+    return titleCase || (talk == 0 && CommentRomaji.isRomaji(text))
+}
 
 // Letters, digits, and underscores (for kept handles like meganekun_tl); Chinese runs to the next space or punctuation
 private val tokenRegex = Regex("""[\p{L}\p{N}\p{M}'’_]+""")

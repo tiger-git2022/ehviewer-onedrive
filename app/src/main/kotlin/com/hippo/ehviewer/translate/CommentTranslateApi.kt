@@ -95,7 +95,13 @@ object CommentTranslateApi {
     // The APIs that answered an error to the parameters turning thinking off, asked without them since
     private val noThinkingParamsRejected = mutableSetOf<String>()
 
-    class Item(val id: Int, val text: String)
+    class Item(val id: Int, val text: String, val note: String? = null)
+
+    /** What a romanized Japanese item is marked with, see [systemPrompt]. */
+    const val NOTE_ROMAJI = "romaji"
+
+    /** The reply: the translations by id, and the ids the model kept as written on purpose (names, titles, contents). */
+    class Replies(val texts: Map<Int, String>, val kept: Set<Int> = emptySet())
 
     /** Whether thinking is turned off for a request of [items]. */
     fun thinkingOff(mode: ThinkingMode, items: List<Item>, shortRequestChars: Int = DEFAULT_SHORT_REQUEST_CHARS) = when (mode) {
@@ -114,19 +120,33 @@ object CommentTranslateApi {
         target: TargetLanguage,
         strictRetry: Boolean = false,
         onPartial: ((Map<Int, String>) -> Unit)? = null,
-    ): Map<Int, String> {
+    ): Map<Int, String> = translateReplies(config, items, target, strictRetry, force = false, onPartial).texts
+
+    /** As [translate], with the ids kept on purpose; [force]: the reader asked for a translation of all of them. */
+    suspend fun translateReplies(
+        config: TranslateConfig,
+        items: List<Item>,
+        target: TargetLanguage,
+        strictRetry: Boolean = false,
+        force: Boolean = false,
+        onPartial: ((Map<Int, String>) -> Unit)? = null,
+    ): Replies {
         if (!config.isComplete) throw TranslateException("API not configured")
         val onContent: ((String) -> Unit)? = onPartial?.let { callback ->
             { content -> partialTranslations(content).takeIf { it.isNotEmpty() }?.let(callback) }
         }
-        val content = request(config, systemPrompt(target, strictRetry), userContent(items), thinkingOff(config.thinking, items, config.shortRequestChars), onContent)
+        val content = request(config, systemPrompt(target, strictRetry, force), userContent(items), thinkingOff(config.thinking, items, config.shortRequestChars), onContent)
         val parsed = parseTranslations(content)
-        if (parsed != null) return parsed
+        if (parsed != null) return Replies(parsed, if (force) emptySet() else parseKept(content))
         // Not the JSON asked for: a single comment is its own translation, a page is asked again comment by comment
         return if (items.size == 1) {
-            mapOf(items[0].id to cleanContent(content))
+            Replies(mapOf(items[0].id to cleanContent(content)))
         } else {
-            items.associate { item -> item.id to translate(config, listOf(item), target, strictRetry, onPartial).getValue(item.id) }
+            val replies = items.map { item -> item.id to translateReplies(config, listOf(item), target, strictRetry, force, onPartial) }
+            Replies(
+                replies.associate { (id, r) -> id to r.texts.getValue(id) },
+                replies.filter { (id, r) -> id in r.kept }.mapTo(HashSet()) { it.first },
+            )
         }
     }
 
@@ -244,7 +264,7 @@ object CommentTranslateApi {
         return body.toString()
     }
 
-    fun systemPrompt(target: TargetLanguage, strictRetry: Boolean = false) = buildString {
+    fun systemPrompt(target: TargetLanguage, strictRetry: Boolean = false, force: Boolean = false) = buildString {
         append(
             """
             You translate comments left on an online gallery of manga, doujinshi and illustrations into ${target.promptName}.
@@ -254,11 +274,16 @@ object CommentTranslateApi {
             Always translate ordinary words, phrases, exclamations, memes and repeated phrases (like "wake up wake up") into ${target.promptName}; never leave them untranslated in the source language.
             If a text mixes ${target.promptName} with another language, keep the ${target.promptName} parts as written and translate all other-language parts into ${target.promptName}.
             Names: keep the names of artists, circles, groups and translators, and the titles of works (gallery titles in brackets too), exactly as written. Translate the names of characters into ${target.promptName}, using the name fans know them by where there is one.
-            Reply with only a JSON array of objects with the same ids and the translated texts, like [{"id":1,"text":"..."}].
+            Romanized Japanese (romaji, like "kimochi ii", "yamete kudasai", "sugoi desu ne") is Japanese written in Latin letters: translate what it means, unless it is the title of a work. A text marked "note":"romaji" looks like romaji.
+            If a whole text is only names and titles, or a table of contents or a list of works and their authors, return it exactly as written and add "keep":true to its object. Never use keep for a text that says anything: translate it.
+            Reply with only a JSON array of objects with the same ids and the translated texts, like [{"id":1,"text":"..."}] (with "keep":true where kept as written).
             """.trimIndent(),
         )
         if (strictRetry) {
             append("\nA previous attempt left some text untranslated or answered in the wrong language. You MUST translate every text into ${target.promptName} and never echo the source language unchanged.")
+        }
+        if (force) {
+            append("\nThe reader asked for these texts to be translated in full: translate the titles of works and the contents too, as best you can, and do not use keep.")
         }
     }
 
@@ -267,6 +292,7 @@ object CommentTranslateApi {
             addJsonObject {
                 put("id", item.id)
                 put("text", item.text)
+                item.note?.let { put("note", it) }
             }
         }
     }.toString()
@@ -384,17 +410,30 @@ object CommentTranslateApi {
 
     /** The translations by id from the JSON array of the reply, null if it holds none. */
     fun parseTranslations(content: String): Map<Int, String>? {
-        val cleaned = cleanContent(content)
-        val start = cleaned.indexOf('[')
-        val end = cleaned.lastIndexOf(']')
-        if (start < 0 || end <= start) return null
-        val array = runCatching { json.parseToJsonElement(cleaned.substring(start, end + 1)) as? JsonArray }.getOrNull() ?: return null
+        val array = replyArray(content) ?: return null
         val result = array.mapNotNull { element ->
             val obj = element as? JsonObject ?: return@mapNotNull null
-            val id = obj["id"]?.jsonPrimitive?.let { it.intOrNull ?: it.contentOrNull?.toIntOrNull() } ?: return@mapNotNull null
+            val id = idOf(obj) ?: return@mapNotNull null
             val text = obj["text"]?.jsonPrimitive?.contentOrNull ?: return@mapNotNull null
             id to text
         }.toMap()
         return result.ifEmpty { null }
+    }
+
+    /** The ids the reply marked "keep":true, kept as written on purpose. */
+    fun parseKept(content: String): Set<Int> = replyArray(content)?.mapNotNullTo(HashSet()) { element ->
+        val obj = element as? JsonObject ?: return@mapNotNullTo null
+        val keep = (obj["keep"] as? JsonPrimitive)?.contentOrNull?.lowercase() == "true"
+        if (keep) idOf(obj) else null
+    }.orEmpty()
+
+    private fun idOf(obj: JsonObject) = (obj["id"] as? JsonPrimitive)?.let { it.intOrNull ?: it.contentOrNull?.toIntOrNull() }
+
+    private fun replyArray(content: String): JsonArray? {
+        val cleaned = cleanContent(content)
+        val start = cleaned.indexOf('[')
+        val end = cleaned.lastIndexOf(']')
+        if (start < 0 || end <= start) return null
+        return runCatching { json.parseToJsonElement(cleaned.substring(start, end + 1)) as? JsonArray }.getOrNull()
     }
 }

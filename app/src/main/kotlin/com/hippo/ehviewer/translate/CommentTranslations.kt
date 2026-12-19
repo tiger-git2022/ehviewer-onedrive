@@ -35,6 +35,12 @@ sealed interface CommentTranslation {
     data class Done(override val language: String?, val text: String) : CommentTranslation
 
     data class Failed(override val language: String?, val message: String) : CommentTranslation
+
+    /**
+     * Left as written, to be translated only if the reader asks ([CommentTranslations.retranslate]): a list of contents
+     * ([toc]), or names and titles the model kept on purpose.
+     */
+    data class Kept(override val language: String?, val toc: Boolean) : CommentTranslation
 }
 
 /**
@@ -93,19 +99,21 @@ object CommentTranslations {
 
     /**
      * Translates [comment] again, its kept translation dropped: thinking first unless turned off, a short comment
-     * translated without it may have been answered rather than translated.
+     * translated without it may have been answered rather than translated. One left as written ([CommentTranslation.Kept])
+     * is translated in full, titles and contents too: the reader asked for it.
      */
     fun retranslate(comment: GalleryComment) {
         val config = config.let { if (it.thinking == ThinkingMode.OFF) it else it.copy(thinking = ThinkingMode.ON) }
         if (!config.isComplete) return
         val target = target
         val key = key(comment.comment, target)
+        val force = getState(key) is CommentTranslation.Kept
         scope.launch {
             val cache = cache()
             synchronized(cache) { cache.remove(key) }
             saveCache()
             synchronized(lock) { setState(key, null) }
-            translate(listOf(comment), config, target, retry = true)
+            translate(listOf(comment), config, target, retry = true, force = force)
         }
     }
 
@@ -114,7 +122,13 @@ object CommentTranslations {
         states.values.forEach { if (it.value is CommentTranslation.Failed) it.value = null }
     }
 
-    private suspend fun translate(comments: List<GalleryComment>, config: TranslateConfig, target: TargetLanguage, retry: Boolean) {
+    private suspend fun translate(
+        comments: List<GalleryComment>,
+        config: TranslateConfig,
+        target: TargetLanguage,
+        retry: Boolean,
+        force: Boolean = false,
+    ) {
         val cache = cache()
         val todo = synchronized(lock) {
             comments.mapNotNull { comment ->
@@ -124,47 +138,71 @@ object CommentTranslations {
                     is CommentTranslation.Failed -> if (!retry) return@mapNotNull null
                     else -> return@mapNotNull null
                 }
-                // A list of the contents or of the series, or a raw and where to buy it, is left as it is, even if it
-                // was translated by an older version
                 val text = plainText(comment.comment)
-                if (CommentListing.isListing(text) || CommentSeries.isSeriesList(text) || CommentLinks.isLinksOnly(text)) {
-                    setState(key, CommentTranslation.NotNeeded(null))
+                val entry = synchronized(cache) { cache[key] }
+                // Translated at the reader's asking: kept so, whatever the checks below say
+                if (entry != null && entry.f) {
+                    setState(key, CommentTranslation.Done(entry.l, entry.t))
                     return@mapNotNull null
                 }
-                // A kept reply that was no translation (from before the check) is asked for again
-                val cached = synchronized(cache) { cache[key] }?.takeIf { isTranslationInto(it.t, text, target) }
-                if (cached != null) {
-                    setState(key, CommentTranslation.Done(cached.l, cached.t))
-                    null
-                } else {
-                    setState(key, CommentTranslation.Pending(null))
-                    key to comment
+                if (!force) {
+                    // A list of the contents or of the series, or a raw and where to buy it, is left as it is, even if
+                    // it was translated by an older version. A remark beside a list of contents is translated
+                    val analysis = CommentSegments.analyze(text, target)
+                    if (analysis.listing && analysis.segments.none { it.translate }) {
+                        setState(key, CommentTranslation.Kept(null, toc = true))
+                        return@mapNotNull null
+                    }
+                    if (CommentSeries.isSeriesList(text) || CommentLinks.isLinksOnly(text)) {
+                        setState(key, CommentTranslation.NotNeeded(null))
+                        return@mapNotNull null
+                    }
+                    if (entry != null && entry.k) {
+                        setState(key, CommentTranslation.Kept(entry.l, toc = false))
+                        return@mapNotNull null
+                    }
+                    // A kept reply that was no translation (from before the check) is asked for again
+                    if (entry != null && isTranslationInto(entry.t, text, target)) {
+                        setState(key, CommentTranslation.Done(entry.l, entry.t))
+                        return@mapNotNull null
+                    }
                 }
+                setState(key, CommentTranslation.Pending(null))
+                key to comment
             }
         }
         if (todo.isEmpty()) return
         try {
             val pending = todo.mapNotNull { (key, comment) ->
                 val text = plainText(comment.comment)
-                val segments = CommentSegments.split(text, target)
+                val analysis = CommentSegments.analyze(text, target, force)
+                val segments = analysis.segments
                 // Detect only on non-target segments so target-language lines (e.g. Chinese) never mask foreign ones
                 val toSend = ArrayList<Pair<Int, String>>()
+                val notes = ArrayList<String?>()
                 var detectedLanguage: String? = null
                 segments.forEachIndexed { segIndex, seg ->
                     if (!seg.translate) return@forEachIndexed
-                    val (needed, language) = detect(seg.text, target)
-                    if (detectedLanguage == null && language != null) detectedLanguage = language
-                    if (needed) toSend += segIndex to seg.text
+                    val detection = detect(seg.text, target)
+                    if (detectedLanguage == null && detection.language != null) detectedLanguage = detection.language
+                    if (detection.needed) {
+                        toSend += segIndex to seg.text
+                        notes += if (detection.romaji) CommentTranslateApi.NOTE_ROMAJI else null
+                    }
                 }
                 if (toSend.isNotEmpty()) {
                     setState(key, CommentTranslation.Pending(detectedLanguage))
-                    ToTranslate(key, text, segments, toSend, detectedLanguage)
+                    ToTranslate(key, text, segments, toSend, notes, detectedLanguage)
                 } else {
-                    setState(key, CommentTranslation.NotNeeded(detectedLanguage ?: target.primary))
+                    // Nothing but a list of contents (and names around it) to translate: left as it is, unless asked
+                    setState(
+                        key,
+                        if (analysis.listing) CommentTranslation.Kept(detectedLanguage, toc = true) else CommentTranslation.NotNeeded(detectedLanguage ?: target.primary),
+                    )
                     null
                 }
             }
-            chunks(pending).forEach { chunk -> translateChunk(chunk, config, target, cache) }
+            chunks(pending).forEach { chunk -> translateChunk(chunk, config, target, cache, force = force) }
         } finally {
             // Cancelled or crashed half way: translated again next time
             synchronized(lock) { todo.forEach { (key, _) -> if (getState(key) is CommentTranslation.Pending) setState(key, null) } }
@@ -176,6 +214,8 @@ object CommentTranslations {
         val text: String,
         val segments: List<CommentSegments.Segment>,
         val parts: List<Pair<Int, String>>,
+        /** For each of [parts], what the model is told of it ([CommentTranslateApi.NOTE_ROMAJI]), or null. */
+        val notes: List<String?>,
         val language: String?,
     ) {
         val sendChars: Int get() = parts.sumOf { it.second.length }
@@ -217,6 +257,7 @@ object CommentTranslations {
         target: TargetLanguage,
         cache: LinkedHashMap<String, CachedTranslation>,
         isRetry: Boolean = false,
+        force: Boolean = false,
     ) {
         // Flatten each comment's translatable segments into sequential API items, mapping item id -> (comment, partIndex)
         val items = ArrayList<CommentTranslateApi.Item>()
@@ -226,14 +267,14 @@ object CommentTranslations {
             val ids = ArrayList<Int>(comment.parts.size)
             comment.parts.forEachIndexed { partIndex, (_, partText) ->
                 val id = items.size + 1
-                items += CommentTranslateApi.Item(id, partText)
+                items += CommentTranslateApi.Item(id, partText, comment.notes.getOrNull(partIndex))
                 mapping += comment to partIndex
                 ids += id
             }
             itemIdsByComment[comment] = ids
         }
         val result = try {
-            CommentTranslateApi.translate(config, items, target, strictRetry = isRetry) { partial ->
+            CommentTranslateApi.translateReplies(config, items, target, strictRetry = isRetry, force = force) { partial ->
                 // Streamed: reassemble each comment's segments as translations come in
                 val grouped = HashMap<ToTranslate, MutableMap<Int, String>>()
                 partial.forEach { (id, text) ->
@@ -259,16 +300,23 @@ object CommentTranslations {
         chunk.forEach { comment ->
             val ids = itemIdsByComment.getValue(comment)
             val translatedParts = HashMap<Int, String>()
+            var keptAny = false
             var error: String? = null
             comment.parts.forEachIndexed { partIndex, (_, sourcePart) ->
-                val partText = result[ids[partIndex]]?.trim()
+                val id = ids[partIndex]
+                val partText = result.texts[id]?.trim()
+                // As it was: a name, a title, a list the model kept
+                val echo = partText != null && partText == sourcePart.trim()
                 when {
                     partText.isNullOrEmpty() -> error = "No translation in the reply"
-                    !isTranslationInto(partText, sourcePart, target) -> {
+                    echo && !force && id in result.kept && mayKeep(sourcePart) -> keptAny = true
+                    isTranslationInto(partText, sourcePart, target) -> if (echo) keptAny = true else translatedParts[partIndex] = partText
+                    // Asked twice, kept twice: a short name or title, shown as kept rather than as a failure
+                    echo && isRetry && !force && mayKeep(sourcePart) && isShort(sourcePart) -> keptAny = true
+                    else -> {
                         logcat(TAG) { "Not a translation into ${target.code}: $partText" }
                         error = "Reply not in ${target.displayName}: ${partText.take(40)}"
                     }
-                    else -> translatedParts[partIndex] = partText
                 }
             }
             if (error != null) {
@@ -280,32 +328,48 @@ object CommentTranslations {
                 } else {
                     setState(comment.key, CommentTranslation.Failed(comment.language, error!!))
                 }
+            } else if (translatedParts.isEmpty() && keptAny) {
+                setState(comment.key, CommentTranslation.Kept(comment.language, toc = false))
+                synchronized(cache) { cache[comment.key] = CachedTranslation(comment.language, comment.text, k = true) }
+                savedAny = true
             } else {
                 val assembled = comment.assemble(translatedParts)
                 setState(comment.key, CommentTranslation.Done(comment.language, assembled))
-                synchronized(cache) { cache[comment.key] = CachedTranslation(comment.language, assembled) }
+                synchronized(cache) { cache[comment.key] = CachedTranslation(comment.language, assembled, f = force) }
                 savedAny = true
             }
         }
         if (savedAny) saveCache()
         if (retryComments.isNotEmpty()) {
             val retryConfig = if (config.thinking == ThinkingMode.AUTO) config.copy(thinking = ThinkingMode.ON) else config
-            translateChunk(retryComments, retryConfig, target, cache, isRetry = true)
+            translateChunk(retryComments, retryConfig, target, cache, isRetry = true, force = force)
         }
     }
 
-    /** Whether [text] needs translating into [target], and its language. */
-    private suspend fun detect(text: String, target: TargetLanguage): Pair<Boolean, String?> = when (val guess = CommentScript.guess(text)) {
-        null -> false to null
+    /** Whether [source] may be kept as written: no sentence in it, in English or in romanized Japanese. */
+    private fun mayKeep(source: String): Boolean = !CommentRomaji.isRomajiSentence(source) && source.lines().none { line ->
+        val words = CommentWords.latinWords(line)
+        words.size >= 4 && CommentWords.talkCount(words) >= 2
+    }
+
+    private fun isShort(source: String) = source.trim().length <= 80 && CommentWords.latinWords(source).size <= 10
+
+    private class Detection(val needed: Boolean, val language: String?, val romaji: Boolean = false)
+
+    /** Whether [text] needs translating into [target], its language, and whether it is romanized Japanese. */
+    private suspend fun detect(text: String, target: TargetLanguage): Detection = when (val guess = CommentScript.guess(text)) {
+        null -> Detection(false, null)
         CommentScript.OTHER -> {
             // A romanized language ("ja-Latn") is no language the reader reads, it is translated;
             // non-CJK script text is never already in a CJK target even if ML Kit mislabels a short phrase.
-            val language = identify(text)
-            val needed = target.primary in setOf(CommentScript.CHINESE, CommentScript.JAPANESE, CommentScript.KOREAN) ||
+            val identified = identify(text)
+            val romaji = identified == "ja-Latn" || CommentRomaji.isRomaji(text) || CommentRomaji.isRomajiSentence(text)
+            val language = if (romaji) CommentScript.JAPANESE else identified
+            val needed = romaji || target.primary in setOf(CommentScript.CHINESE, CommentScript.JAPANESE, CommentScript.KOREAN) ||
                 language != target.primary
-            needed to language
+            Detection(needed, language, romaji)
         }
-        else -> (guess != target.primary) to guess
+        else -> Detection(guess != target.primary, guess)
     }
 
     private val identifier by lazy {
@@ -335,9 +399,10 @@ object CommentTranslations {
         return digest.joinToString("") { "%02x".format(it) }
     }
 
-    // The cache of the translations, by key, oldest first
+    // The cache of the translations, by key, oldest first. [k]: kept as written ([t] the comment as it was); [f]:
+    // translated at the reader's asking, kept so
     @Serializable
-    private class CachedTranslation(val l: String? = null, val t: String)
+    private class CachedTranslation(val l: String? = null, val t: String, val k: Boolean = false, val f: Boolean = false)
 
     private val json = Json { ignoreUnknownKeys = true }
     private val cacheFile: File

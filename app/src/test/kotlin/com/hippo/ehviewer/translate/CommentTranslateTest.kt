@@ -385,4 +385,121 @@ class CommentTranslateTest {
         // One language only is no list of versions
         assertFalse(CommentSeries.isSeriesList("English\nEnglish\nEnglish please"))
     }
+
+    @Test
+    fun romaji() {
+        assertTrue(CommentRomaji.isRomaji("kuzure yuku risei no hate ni"))
+        assertTrue(CommentRomaji.isRomaji("Ore no Imouto ga Konna ni Kawaii Wake ga Nai"))
+        assertFalse(CommentRomaji.isRomaji("Thought it was Kronii from the thumbnail"))
+        assertFalse(CommentRomaji.isRomaji("made in heaven"))
+        assertFalse(CommentRomaji.isRomaji("wake up wake up wake up"))
+        // Said, not a title
+        assertTrue(CommentRomaji.isRomajiSentence("kimochi ii"))
+        assertTrue(CommentRomaji.isRomajiSentence("Sugoi desu ne"))
+        assertTrue(CommentRomaji.isRomajiSentence("yamete kudasai!!"))
+        assertTrue(CommentRomaji.isRomajiSentence("Kimochi"))
+        assertFalse(CommentRomaji.isRomajiSentence("Ore no Imouto ga Konna ni Kawaii Wake ga Nai"))
+        assertFalse(CommentRomaji.isRomajiSentence("kuzure yuku risei no hate ni"))
+        assertFalse(CommentRomaji.isRomajiSentence("Part II"))
+    }
+
+    @Test
+    fun titleLike() {
+        assertTrue(isTitleLike("Kuzure yuku risei no hate ni"))
+        assertTrue(isTitleLike("[Chococornet (Tenro Aya)] Collapse Kuzure Yuku Risei [Digital]"))
+        assertTrue(isTitleLike("Ore no Imouto ga Konna ni Kawaii Wake ga Nai"))
+        assertTrue(isTitleLike("Kronii"))
+        assertFalse(isTitleLike("Kronii is so cute"))
+        assertFalse(isTitleLike("wake up wake up wake up"))
+        assertFalse(isTitleLike("kimochi ii"))
+        assertFalse(isTitleLike("Will there be part?"))
+        assertFalse(isTitleLike("Thanks"))
+        // Chinese or Japanese only as a title in a list of contents
+        assertFalse(isTitleLike("はじめての夜"))
+        assertTrue(isTitleLike("はじめての夜", cjkTitles = true))
+        assertTrue(isTitleLike("キミは俺の本指名(推し)！ 1話", cjkTitles = true))
+        assertFalse(isTitleLike("続きが読みたいです。", cjkTitles = true))
+    }
+
+    @Test
+    fun mostlyChineseNotSent() {
+        val zh = TargetLanguage.SimplifiedChinese
+        // A romanized title among Chinese is kept: neither sent nor checked as untranslated
+        val withTitle = "感谢汉化！\nKuzure yuku risei no hate ni\n期待续作"
+        assertTrue(CommentSegments.split(withTitle, zh).none { it.translate })
+        assertTrue(isTranslationInto(withTitle, withTitle, zh))
+        val withGalleryTitle = "求汉化这本\n[Chococornet (Tenro Aya)] Collapse Kuzure Yuku Risei [Digital]"
+        assertTrue(CommentSegments.split(withGalleryTitle, zh).none { it.translate })
+        // English tags in a Chinese line are terms, not a sentence
+        assertTrue(CommentSegments.split("这本的标签建议加上 big breasts, sole female, nakadashi", zh).none { it.translate })
+        // A Japanese title in 『』 in a Chinese line
+        assertTrue(CommentSegments.split("求『となりのお姉さんがエッチすぎる』的汉化", zh).none { it.translate })
+        // A sentence among Chinese is still sent
+        val withSentence = "感谢汉化！\nThe second story is the best one in the book, thanks for the upload"
+        assertEquals(listOf("The second story is the best one in the book, thanks for the upload"), CommentSegments.split(withSentence, zh).filter { it.translate }.map { it.text.trim() })
+        val withRomajiTalk = "这本太棒了\nkimochi ii desu ne"
+        assertTrue(CommentSegments.split(withRomajiTalk, zh).any { it.translate })
+        // The reader asked: all that is not Chinese is sent
+        assertTrue(CommentSegments.split(withTitle, zh, force = true).any { it.translate })
+        // A romanized word said is no name kept
+        assertFalse(isTranslationInto("Kimochi", "Kimochi", zh))
+        assertTrue(isTranslationInto("舒服", "Kimochi", zh))
+        assertTrue(isTranslationInto("Kronii", "Kronii", zh))
+    }
+
+    @Test
+    fun looseListing() {
+        val zh = TargetLanguage.SimplifiedChinese
+        // Pages at the end of the line, under a heading
+        val trailing = "目次\nはじめての夜 …… 3\nとなりの奥さん …… 27\n夏の終わりに …… 51"
+        val trailingAnalysis = CommentSegments.analyze(trailing, zh)
+        assertTrue(trailingAnalysis.listing)
+        assertTrue(trailingAnalysis.segments.none { it.translate })
+        // Chapters numbered, no heading
+        val chapters = "第1話 はじめての夜\n第2話 となりの奥さん\n第3話 夏の終わりに"
+        assertTrue(CommentSegments.analyze(chapters, zh).let { it.listing && it.segments.none { s -> s.translate } })
+        val englishChapters = "Chapter 1: First Night\nChapter 2: The Wife Next Door\nChapter 3: End of Summer"
+        assertTrue(CommentSegments.analyze(englishChapters, zh).listing)
+        // Leaders of dashes
+        val dashes = "Foo Bar ---------- Artist One\nBaz Qux ---------- Artist Two\nQuux Corge ------- Artist Three"
+        assertTrue(CommentSegments.analyze(dashes, zh).listing)
+        // Pages in parentheses and in brackets
+        assertTrue(CommentSegments.analyze("Contents\nFirst Night (p.3)\nThe Wife Next Door (p.27)\nEnd of Summer (p.51)", zh).listing)
+        assertTrue(CommentSegments.analyze("[003] First Night\n[027] The Wife Next Door\n[051] End of Summer", zh).listing)
+        // A remark above the list is translated, the list is not
+        val remark = "Thanks for the upload! The second story is my favorite.\n\nContents\n001 - Foo / Bar\n021 - Baz / Qux\n045 - Quux / Corge"
+        val remarkAnalysis = CommentSegments.analyze(remark, zh)
+        assertTrue(remarkAnalysis.listing)
+        assertEquals(listOf("Thanks for the upload! The second story is my favorite."), remarkAnalysis.segments.filter { it.translate }.map { it.text })
+        assertEquals(remark, remarkAnalysis.segments.joinToString("") { it.text })
+        // Not lists: the points of a review, short numbered remarks, ellipses, a link list with a date
+        assertFalse(CommentSegments.analyze("Thoughts:\n1. The art is great\n2. The story drags\n3. Too short\n4. Still worth it", zh).listing)
+        assertFalse(CommentSegments.analyze("1. Art\n2. Story\n3. Ending", zh).listing)
+        assertFalse(CommentSegments.analyze("そうか……\nでも……\nうーん……\nまあ……好きだけど……", zh).listing)
+        assertFalse(CommentSegments.analyze("Page 12 is the best...\nAnd 30 too\nLove it\nThanks for uploading\nMore please", zh).listing)
+        assertFalse(
+            CommentSegments.analyze(
+                "图源：https://exhentai.org/g/1/a/\n1：https://exhentai.org/g/2/b/\n2：https://exhentai.org/g/3/c/\n3：https://exhentai.org/g/4/d/\n4：本书\n2026.11.14",
+                zh,
+            ).listing,
+        )
+        // The strict list (the one anthologies are split by) stays as it was
+        assertFalse(CommentListing.isListing(trailing))
+        assertFalse(CommentListing.isListing(chapters))
+    }
+
+    @Test
+    fun keepAndNotes() {
+        val content = """[{"id":1,"text":"[Circle] Title","keep":true},{"id":2,"text":"好"},{"id":"3","text":"x","keep":"true"}]"""
+        assertEquals(setOf(1, 3), CommentTranslateApi.parseKept(content))
+        assertEquals(mapOf(1 to "[Circle] Title", 2 to "好", 3 to "x"), CommentTranslateApi.parseTranslations(content))
+        assertEquals(emptySet(), CommentTranslateApi.parseKept("你好"))
+        val user = CommentTranslateApi.userContent(listOf(CommentTranslateApi.Item(1, "kimochi ii", CommentTranslateApi.NOTE_ROMAJI), CommentTranslateApi.Item(2, "hi")))
+        assertEquals("""[{"id":1,"text":"kimochi ii","note":"romaji"},{"id":2,"text":"hi"}]""", user)
+        val zh = TargetLanguage.SimplifiedChinese
+        assertTrue("\"keep\":true" in CommentTranslateApi.systemPrompt(zh))
+        assertTrue("romaji" in CommentTranslateApi.systemPrompt(zh))
+        assertTrue("do not use keep" in CommentTranslateApi.systemPrompt(zh, force = true))
+        assertFalse("do not use keep" in CommentTranslateApi.systemPrompt(zh))
+    }
 }

@@ -219,7 +219,8 @@ private fun String.toCommentHtml(): String = buildString(length) {
 
 /**
  * Fork: below a translated comment, where it was translated from and a link to the original ("译自 韩语 · 显示原文"),
- * the translation running or failed (with a retry). Nothing for a comment in the target language.
+ * the translation running or failed (with a retry), or left as written (with a translation if wanted). Nothing for a
+ * comment in the target language.
  */
 @Composable
 private fun TranslationLine(
@@ -252,6 +253,12 @@ private fun TranslationLine(
             )
         }
         is CommentTranslation.Failed -> Triple(stringResource(R.string.comment_translate_failed, translation.message), stringResource(R.string.comment_translate_retry), onRetry)
+        // Left as written (a list of contents, names and titles): translated in full if asked
+        is CommentTranslation.Kept -> Triple(
+            stringResource(if (translation.toc) R.string.comment_kept_toc else R.string.comment_kept_names),
+            stringResource(R.string.comment_force_translate),
+            onRetranslate,
+        )
     }
     val failed = translation is CommentTranslation.Failed
     Row(modifier = modifier, verticalAlignment = Alignment.CenterVertically) {

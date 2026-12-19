@@ -938,6 +938,9 @@
     <string name="comment_translating_from">Translating from %s…</string>
     <string name="comment_translate_failed">Translation failed: %s</string>
     <string name="comment_translate_retry">Retry</string>
+    <string name="comment_kept_toc">Contents, not translated</string>
+    <string name="comment_kept_names">Names and titles, kept as written</string>
+    <string name="comment_force_translate">Translate anyway</string>
     <string name="comment_translate_toggle">Translate comments</string>
     <string name="copy_comment_translation">Copy translation</string>
     <string name="select_text">Select text</string>

@@ -920,6 +920,9 @@
     <string name="comment_translating_from">正在翻译（%s）…</string>
     <string name="comment_translate_failed">翻译失败：%s</string>
     <string name="comment_translate_retry">重试</string>
+    <string name="comment_kept_toc">目录，未翻译</string>
+    <string name="comment_kept_names">名称或标题，保留原文</string>
+    <string name="comment_force_translate">强制翻译</string>
     <string name="comment_translate_toggle">翻译评论</string>
     <string name="copy_comment_translation">复制译文</string>
     <string name="select_text">选择文字</string>
