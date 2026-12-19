@@ -1,5 +1,9 @@
 package com.hippo.ehviewer.wnacg
 
+import androidx.collection.SieveCache
+import arrow.fx.coroutines.parMap
+import com.ehviewer.core.files.metadataOrNull
+import com.ehviewer.core.files.openFileDescriptor
 import com.ehviewer.core.model.BaseGalleryInfo
 import com.ehviewer.core.model.GalleryComment
 import com.ehviewer.core.model.GalleryCommentList
@@ -12,9 +16,16 @@ import com.ehviewer.core.model.PowerStatus
 import com.ehviewer.core.model.TagNamespace
 import com.ehviewer.core.model.V1GalleryPreview
 import com.ehviewer.core.model.VoteStatus
+import com.ehviewer.core.util.logcat
 import com.hippo.ehviewer.chapters.Wnacg
 import com.hippo.ehviewer.client.data.fillInfo
 import com.hippo.ehviewer.client.parser.ParserUtils
+import com.hippo.ehviewer.download.DownloadManager
+import com.hippo.ehviewer.download.archiveFile
+import com.hippo.ehviewer.util.FileUtils
+import kotlinx.coroutines.CancellationException
+import moe.tarsin.coroutines.runSuspendCatching
+import okio.Path
 
 // Fork: the details of an album of 紳士漫畫, see WnacgGalleries.kt
 
@@ -52,6 +63,7 @@ suspend fun wnacgDetail(gid: Long, info: GalleryInfo?): GalleryDetail {
     return GalleryDetail(
         galleryInfo = base,
         language = language,
+        size = cachedOrLocalWnacgSize(gid),
         tagGroups = tagGroups,
         comments = GalleryCommentList(comments, hasMore = album.commentCount > album.comments.size),
         previewList = wnacgPreviews(album.thumbnails),
@@ -59,6 +71,68 @@ suspend fun wnacgDetail(gid: Long, info: GalleryInfo?): GalleryDetail {
         fillInfo()
         // Its language is the one of its category, also for a title that tells another
         if (language == "Japanese") simpleLanguage = null
+    }
+}
+
+private const val WNACG_SIZE_SAMPLES = 8
+private const val WNACG_SIZE_CONCURRENCY = 4
+private val wnacgSizeCache = SieveCache<Long, String>(64)
+
+/** Returns locally downloaded archive size or previously cached size for Wnacg album [gid], without network calls. */
+private fun cachedOrLocalWnacgSize(gid: Long): String? {
+    localWnacgArchiveSize(gid)?.let { return FileUtils.humanReadableByteCount(it) }
+    return synchronized(wnacgSizeCache) { wnacgSizeCache[-gid] }
+}
+
+private fun localWnacgArchiveSize(gid: Long): Long? {
+    val archive: Path = DownloadManager.getDownloadInfo(gid)?.archiveFile ?: return null
+    return archive.metadataOrNull()?.size?.takeIf { it > 0L }
+        ?: runCatching { archive.openFileDescriptor("r").use { it.statSize } }.getOrNull()?.takeIf { it > 0L }
+}
+
+/**
+ * Fork: resolves the display size of Wnacg album [gid] (e.g. "44.2 MiB" when local or <= 8 pages, "≈ 43.8 MiB"
+ * when estimated from 8 evenly spaced HTTP HEAD Content-Length probes). Returns null if unavailable.
+ */
+suspend fun wnacgSize(gid: Long): String? {
+    if (!isWnacg(gid)) return null
+    val aid = -gid
+    localWnacgArchiveSize(gid)?.let { bytes ->
+        return FileUtils.humanReadableByteCount(bytes)
+    }
+    synchronized(wnacgSizeCache) { wnacgSizeCache[aid] }?.let { return it }
+    val urls = try {
+        Wnacg.images(aid)
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        logcat("WnacgSize", e)
+        return null
+    }
+    val indices = wnacgSampleIndices(urls.size, WNACG_SIZE_SAMPLES)
+    val lengths = indices.parMap(concurrency = WNACG_SIZE_CONCURRENCY) { index ->
+        runSuspendCatching { Wnacg.imageLength(aid, urls[index]) }.getOrNull()
+    }.filterNotNull()
+    val formatted = formatWnacgSize(urls.size, lengths) ?: return null
+    synchronized(wnacgSizeCache) { wnacgSizeCache[aid] = formatted }
+    return formatted
+}
+
+internal fun wnacgSampleIndices(total: Int, maxSamples: Int = WNACG_SIZE_SAMPLES): List<Int> {
+    if (total <= 0) return emptyList()
+    if (total <= maxSamples) return (0 until total).toList()
+    return (0 until maxSamples).map { i -> (((i + 0.5) / maxSamples) * total).toInt().coerceIn(0, total - 1) }.distinct()
+}
+
+internal fun formatWnacgSize(totalPages: Int, sampledLengths: List<Long>): String? {
+    if (totalPages <= 0 || sampledLengths.isEmpty()) return null
+    val sum = sampledLengths.sum()
+    if (sum <= 0L) return null
+    return if (sampledLengths.size == totalPages) {
+        FileUtils.humanReadableByteCount(sum)
+    } else {
+        val estimated = (sum.toDouble() / sampledLengths.size * totalPages).toLong().coerceAtLeast(1L)
+        "≈ ${FileUtils.humanReadableByteCount(estimated)}"
     }
 }
 

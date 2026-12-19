@@ -4,9 +4,12 @@ import com.hippo.ehviewer.EhApplication.Companion.ktorClient
 import com.hippo.ehviewer.client.executeSafely
 import com.hippo.ehviewer.util.bodyAsUtf8Text
 import com.hippo.ehviewer.util.ensureSuccess
+import io.ktor.client.request.header
 import io.ktor.client.request.parameter
 import io.ktor.client.request.prepareGet
+import io.ktor.client.request.prepareHead
 import io.ktor.client.statement.HttpResponse
+import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import java.time.LocalDateTime
 import java.time.ZoneOffset
@@ -82,6 +85,15 @@ object Wnacg {
         it.status.ensureSuccess()
         parseImages(it.bodyAsUtf8Text())
     }.also { check(it.isNotEmpty()) { "wnacg listed no image of $aid" } }
+
+    /** Fork: queries Content-Length of one image of album [aid] via HTTP HEAD (0 body bytes). */
+    suspend fun imageLength(aid: Long, url: String): Long? = ktorClient.prepareHead(url) {
+        header("Referer", albumUrl(aid))
+    }.executeSafely {
+        it.ensureNotBlocked()
+        it.status.ensureSuccess()
+        it.headers[HttpHeaders.ContentLength]?.toLongOrNull()?.takeIf { len -> len > 0L }
+    }
 
     /** The page of an album that shows on [url], for its Referer. */
     fun albumUrl(aid: Long) = "$BASE/photos-index-aid-$aid.html"

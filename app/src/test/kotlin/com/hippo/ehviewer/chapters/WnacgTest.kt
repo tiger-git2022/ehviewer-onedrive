@@ -228,5 +228,16 @@ class WnacgTest {
         )
     }
 
+    @Test
+    fun estimatesWnacgAlbumSizeFromSamples() {
+        assertEquals(listOf(0, 1, 2, 3), com.hippo.ehviewer.wnacg.wnacgSampleIndices(4, 8))
+        assertEquals(8, com.hippo.ehviewer.wnacg.wnacgSampleIndices(53, 8).size)
+        // Exact when every page was measured
+        assertEquals("2.0 MiB", com.hippo.ehviewer.wnacg.formatWnacgSize(2, listOf(1024L * 1024L, 1024L * 1024L)))
+        // Estimated when sampled
+        assertEquals("≈ 20.0 MiB", com.hippo.ehviewer.wnacg.formatWnacgSize(20, listOf(1024L * 1024L, 1024L * 1024L)))
+        assertEquals(null, com.hippo.ehviewer.wnacg.formatWnacgSize(20, emptyList()))
+    }
+
     private fun millis(time: String) = LocalDateTime.parse(time).toInstant(ZoneOffset.ofHours(8)).toEpochMilli()
 }

@@ -131,6 +131,7 @@ import com.hippo.ehviewer.anthology.AnthologyChapters
 import com.hippo.ehviewer.anthology.isAnthologyChapter
 import com.hippo.ehviewer.wnacg.isWnacg
 import com.hippo.ehviewer.wnacg.wnacgDetail
+import com.hippo.ehviewer.wnacg.wnacgSize
 import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
@@ -196,6 +197,20 @@ fun AnimatedVisibilityScope.GalleryDetailScreen(args: GalleryDetailScreenArgs, n
     (galleryInfo as? GalleryDetail)?.let { detail ->
         LaunchedEffect(detail.gid) {
             PartialSheetReturn.take(detail.gid)?.let { picked -> launchIO { partialDownload(detail, picked) } }
+        }
+        // Fork: 紳士漫畫 pages do not report file size in HTML; probe local archive or HTTP HEAD in background
+        if (isWnacg(detail.gid) && detail.size.isNullOrBlank()) {
+            LaunchedEffect(detail.gid, detail.size) {
+                val resolved = withIOContext { wnacgSize(detail.gid) }
+                if (!resolved.isNullOrBlank()) {
+                    val current = galleryInfo as? GalleryDetail
+                    if (current != null && current.gid == detail.gid && current.size.isNullOrBlank()) {
+                        val updated = current.copy(size = resolved)
+                        detailCache[detail.gid] = updated
+                        galleryInfo = updated
+                    }
+                }
+            }
         }
     }
     // Fork: 紳士漫畫 asked for its check, passed in a page of the app, see ui/WnacgCheck.kt
