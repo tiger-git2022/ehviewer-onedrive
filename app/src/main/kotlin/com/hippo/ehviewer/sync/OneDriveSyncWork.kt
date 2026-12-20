@@ -42,6 +42,7 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.flow.sample
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -312,6 +313,15 @@ data class CloudFavoritesWorkInfo(val running: Boolean = false, val waiting: Boo
         get() = running || waiting
 }
 
+/**
+ * Fork: the last state [cloudFavoritesWorkInfo] gave, the initial value of a page collecting it. A page coming back
+ * from a gallery shows on its first frame what it showed when it left: starting from the default (not active), the sync
+ * banner below the search bar hid for a frame and grew again, and the list moved under it each time.
+ */
+@Volatile
+var lastCloudFavoritesWorkInfo = CloudFavoritesWorkInfo()
+    private set
+
 fun cloudFavoritesWorkInfo(context: Context): Flow<CloudFavoritesWorkInfo> = WorkManager.getInstance(context)
     .getWorkInfosForUniqueWorkFlow(CLOUD_FAVORITES_WORK_NAME)
     .map { infos ->
@@ -324,6 +334,7 @@ fun cloudFavoritesWorkInfo(context: Context): Flow<CloudFavoritesWorkInfo> = Wor
         CloudFavoritesWorkInfo(running = running, waiting = !running && active.isNotEmpty(), nextRunAt = if (running) null else nextRunAt)
     }
     .distinctUntilChanged()
+    .onEach { lastCloudFavoritesWorkInfo = it }
 
 /**
  * Starts [CloudFavoritesWork] now unless it runs: one waiting to go on (after failures its retries come hours apart,
