@@ -31,7 +31,6 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
@@ -55,13 +54,13 @@ import com.ehviewer.core.util.launch
 import com.hippo.ehviewer.collectAsState
 import com.hippo.ehviewer.sync.AutoDownload
 import com.hippo.ehviewer.sync.AutoDownloadIssue
-import com.hippo.ehviewer.sync.CloudFavoritesWorkInfo
 import com.hippo.ehviewer.sync.FavoritesIndexSync
 import com.hippo.ehviewer.sync.OneDriveClient
 import com.hippo.ehviewer.sync.OneDriveSync
 import com.hippo.ehviewer.sync.OneDriveSyncState
 import com.hippo.ehviewer.sync.SyncCategory
 import com.hippo.ehviewer.sync.cloudFavoritesWorkInfo
+import com.hippo.ehviewer.sync.lastCloudFavoritesWorkInfo
 import com.hippo.ehviewer.sync.resumeCloudFavoritesWork
 import com.hippo.ehviewer.ui.screen.GLASS_BAR_TINT
 import com.hippo.ehviewer.ui.settings.SyncLinearProgress
@@ -137,7 +136,7 @@ fun OneDriveSyncIcon(onSynced: () -> Unit = {}) {
     val working by FavoritesIndexSync.working.collectAsState()
     val workProgress by FavoritesIndexSync.workProgress.collectAsState()
     // Queued to go on later: the shared favorites it changed are not "waiting" for the user, it uploads them itself
-    val workInfo by remember { cloudFavoritesWorkInfo(appCtx) }.collectAsState(initial = CloudFavoritesWorkInfo())
+    val workInfo by remember { cloudFavoritesWorkInfo(appCtx) }.collectAsState(initial = lastCloudFavoritesWorkInfo)
     val export by OneDriveSyncState.exportFavoritesIndex.collectAsState()
     val workRunning = export && workInfo.running
     val workWaiting = export && workInfo.waiting
@@ -243,7 +242,7 @@ fun OneDriveSyncProgressBanner(onHeightChanged: (Int) -> Unit, modifier: Modifie
     val syncProgress by OneDriveSync.progress.collectAsState()
     val working by FavoritesIndexSync.working.collectAsState()
     val workProgress by FavoritesIndexSync.workProgress.collectAsState()
-    val workInfo by remember { cloudFavoritesWorkInfo(appCtx) }.collectAsState(initial = CloudFavoritesWorkInfo())
+    val workInfo by remember { cloudFavoritesWorkInfo(appCtx) }.collectAsState(initial = lastCloudFavoritesWorkInfo)
     val export by OneDriveSyncState.exportFavoritesIndex.collectAsState()
     val ipBanUntil by OneDriveSyncState.cloudFavoritesIpBanUntil.collectAsState()
     val nextRunAt = workInfo.nextRunAt
@@ -282,8 +281,8 @@ fun OneDriveSyncProgressBanner(onHeightChanged: (Int) -> Unit, modifier: Modifie
     if (autoDownloadIssue != null) lastIssue[0] = autoDownloadIssue
     // Fork: the height is measured around the animation, not on it: hidden, AnimatedVisibility lays out nothing at all,
     // so its own size was never reported as 0 and the list kept the room of the last bar, an empty gap below the search
-    // bar. Leaving the screen it is 0 too
-    DisposableEffect(Unit) { onDispose { onHeightChanged(0) } }
+    // bar. Not set to 0 when leaving the screen: the page saves the height to restore the same top padding on coming
+    // back from a gallery, and a 0 saved there moved the list up by the height of the bar on each return
     Box(modifier = modifier.onSizeChanged { onHeightChanged(it.height) }) {
         Column(modifier = Modifier.fillMaxWidth()) {
             AnimatedVisibility(

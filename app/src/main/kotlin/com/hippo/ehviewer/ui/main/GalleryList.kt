@@ -35,6 +35,7 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
@@ -108,9 +109,11 @@ fun GalleryList(
 
     // Fork: the OneDrive sync progress below the search bar changes the top padding as it shows, grows and hides. A
     // list scrolled down scrolls by as much, so the items stay where they are; at the top it moves with the padding.
-    // Applied after composition, before the layout using the new padding
+    // Applied after composition, before the layout using the new padding. Saveable: the scroll position restored on coming
+    // back from a gallery was taken with the padding of then, so a padding different on the first frame back (a bar
+    // below the search bar not measured yet) is made up for too, instead of moving the list by as much on each return
     val topPadding = with(LocalDensity.current) { contentPadding.calculateTopPadding().roundToPx() }
-    val lastTopPadding = remember { intArrayOf(topPadding) }
+    val lastTopPadding = rememberSaveable { intArrayOf(topPadding) }
     SideEffect {
         val shift = topPadding - lastTopPadding[0]
         lastTopPadding[0] = topPadding
