@@ -16,6 +16,7 @@
 package com.hippo.ehviewer.client
 
 import android.content.Context
+import androidx.collection.SieveCache
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -53,24 +54,53 @@ import splitties.init.appCtx
 object EhTagDatabase : CoroutineScope {
     override val coroutineContext = Dispatchers.IO + Job()
     private const val NAMESPACE_PREFIX = "n"
+    private const val NOT_FOUND = "\u0000"
     private val PREFIXES = ["-", "~", "tag:", "weak:"]
     private lateinit var tagGroups: Map<String, Map<String, String>>
+    private val findTagCache = SieveCache<String, String>(512)
+    private val nonCreatorCache = SieveCache<String, Boolean>(512)
     private val updateLock = Mutex()
     var initialized by mutableStateOf(false)
+
+    private fun clearLookupCaches() {
+        synchronized(findTagCache) { findTagCache.evictAll() }
+        synchronized(nonCreatorCache) { nonCreatorCache.evictAll() }
+    }
 
     fun getTranslation(prefix: String? = NAMESPACE_PREFIX, tag: String?): String? = tagGroups[prefix]?.get(tag)?.trim()?.ifEmpty { null }
 
     /**
      * Fork: the tag of [namespace] named [name], as the tag itself ("matsuzawa muni") or as its translation ("松沢夢丹");
-     * null when the database has none. See anthology/ (the artists of a contents list in a comment).
+     * null when the database has none. Handles NFKC/space normalization, reversed two-word romanized names, and alias
+     * segments in translations. See anthology/ and wnacg/.
      */
     fun findTag(namespace: TagNamespace, name: String): String? {
         if (!initialized) return null
-        val tags = tagGroups[namespace.prefix] ?: return null
+        val prefix = namespace.prefix ?: return null
+        val tags = tagGroups[prefix] ?: return null
         val wanted = name.trim()
         if (wanted.isEmpty()) return null
-        wanted.lowercase().takeIf { it in tags }?.let { return it }
-        return tags.entries.firstOrNull { it.value.trim().equals(wanted, ignoreCase = true) }?.key
+        val cacheKey = "$prefix:${TitleCreators.normalizeSpaces(wanted)}"
+        synchronized(findTagCache) { findTagCache[cacheKey] }?.let { return it.takeUnless { it == NOT_FOUND } }
+        val found = TitleCreators.matchTagMap(tags, wanted)
+        synchronized(findTagCache) { findTagCache[cacheKey] = found ?: NOT_FOUND }
+        return found
+    }
+
+    /**
+     * Fork: whether [name] matches a known tag in any non-creator namespace (female, male, mixed, other, language,
+     * parody, character, location, reclass). Used when classifying unbracketed 紳士漫畫 tags to avoid misclassifying
+     * content tags as artists.
+     */
+    fun hasNonCreatorTag(name: String): Boolean {
+        if (!initialized) return false
+        val wanted = name.trim()
+        if (wanted.isEmpty()) return false
+        val cacheKey = TitleCreators.normalizeSpaces(wanted)
+        synchronized(nonCreatorCache) { nonCreatorCache[cacheKey] }?.let { return it }
+        val found = TitleCreators.matchesAnyNamespace(tagGroups, TitleCreators.NON_CREATOR_NAMESPACES, wanted)
+        synchronized(nonCreatorCache) { nonCreatorCache[cacheKey] = found }
+        return found
     }
 
     // Copied from https://github.com/EhTagTranslation/EhSyringe/blob/c0cf88da04081072492829673aca34380b14dae6/src/plugin/suggest.ts#L37
@@ -176,6 +206,7 @@ object EhTagDatabase : CoroutineScope {
         if (!initialized) {
             Either.catch {
                 tagGroups = dataFile.read(Source::parseAs)
+                clearLookupCaches()
                 initialized = true
 
                 // Perform only one automatic update (on app startup) per day
@@ -201,6 +232,7 @@ object EhTagDatabase : CoroutineScope {
             val prefix = if (namespace == "rows") NAMESPACE_PREFIX else TagNamespace.from(namespace)!!.prefix!!
             prefix to data["data"]!!.jsonObject.mapValues { it.value.jsonObject["name"]!!.jsonPrimitive.content }
         }
+        clearLookupCaches()
         initialized = true
         sha1File.write { writeString(newSha1) }
         dataFile.write { json.encodeToSink(tagGroups, this) }

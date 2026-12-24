@@ -60,6 +60,7 @@ import com.hippo.ehviewer.spider.SpiderQueen
 import com.hippo.ehviewer.spider.SpiderQueen.Companion.SPIDER_INFO_FILENAME
 import com.hippo.ehviewer.spider.SpiderQueen.OnSpiderListener
 import com.hippo.ehviewer.spider.downloadDirname
+import com.hippo.ehviewer.spider.getComicInfo
 import com.hippo.ehviewer.spider.readComicInfo
 import com.hippo.ehviewer.spider.readCompatFromPath
 import com.hippo.ehviewer.spider.toSimpleTags
@@ -369,6 +370,10 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
             info = DownloadInfo(galleryInfo.asEntity(), galleryInfo.downloadDirname())
             info.label = label
             info.state = DownloadInfo.STATE_WAIT
+            val initialArtists = galleryInfo.getComicInfo().penciller.orEmpty()
+            if (initialArtists.isNotEmpty()) {
+                info.artistInfoList = DownloadArtist.from(info.gid, initialArtists)
+            }
             // Add to all download list and map
             sortMutex.withLock {
                 allInfoList.insertWith(info, sortMode.comparator())
@@ -380,6 +385,9 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
 
             // Save to
             EhDB.putDownloadInfo(info)
+            if (info.artistInfoList.isNotEmpty()) {
+                EhDB.putDownloadArtist(info.gid, info.artistInfoList)
+            }
 
             // Notify
             mutableNotifyFlow.emit(info)

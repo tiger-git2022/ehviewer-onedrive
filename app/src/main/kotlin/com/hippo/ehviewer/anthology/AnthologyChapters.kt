@@ -1,5 +1,6 @@
 package com.hippo.ehviewer.anthology
 
+import com.ehviewer.core.data.model.asEntity
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.model.BaseGalleryInfo
 import com.ehviewer.core.model.GalleryCommentList
@@ -19,6 +20,7 @@ import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.EhTagDatabase
 import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.EhUtils
+import com.hippo.ehviewer.client.TitleCreators
 import com.hippo.ehviewer.client.data.fillInfo
 import com.hippo.ehviewer.ui.screen.detailCache
 import com.hippo.ehviewer.util.FavouriteStatusRouter
@@ -220,16 +222,125 @@ object AnthologyChapters {
         return false
     }
 
-    private fun resolveArtistTags(entry: TocEntry): List<Pair<TagNamespace, String>> {
-        if (!EhTagDatabase.initialized) return emptyList()
-        val found = LinkedHashSet<Pair<TagNamespace, String>>()
-        entry.names.forEach { name ->
-            runCatching {
-                EhTagDatabase.findTag(TagNamespace.Artist, name.text)?.let { found += TagNamespace.Artist to it }
-                    ?: EhTagDatabase.findTag(TagNamespace.Group, name.text)?.let { found += TagNamespace.Group to it }
+    internal fun resolveChapterCreatorTags(
+        entry: TocEntry?,
+        parentTagGroups: List<GalleryTagGroup> = emptyList(),
+        titles: List<String> = emptyList(),
+        existingSimpleTags: List<String>? = null,
+        findTag: (TagNamespace, String) -> String? = EhTagDatabase::findTag,
+        getTranslation: (TagNamespace, String) -> String? = { ns, tag ->
+            if (EhTagDatabase.initialized) EhTagDatabase.getTranslation(ns.prefix, tag) else null
+        },
+    ): List<Pair<TagNamespace, String>> {
+        fun canonicalFallback(raw: String): String {
+            val trimmed = raw.trim()
+            return if (trimmed.all { it.code <= 0x7f }) trimmed.lowercase() else trimmed
+        }
+
+        fun resolveName(raw: String, order: List<TagNamespace> = TitleCreators.CREATOR_NAMESPACES): Pair<TagNamespace, String>? {
+            TitleCreators.matchParentTags(parentTagGroups, raw, order, getTranslation)?.let { return it }
+            for (ns in order) {
+                val found = runCatching { findTag(ns, raw) }.getOrNull()
+                if (found != null) return ns to found
+            }
+            return null
+        }
+
+        val existingCreators = existingSimpleTags.orEmpty().mapNotNull { raw ->
+            val parts = raw.removePrefix("_").split(':', limit = 2)
+            if (parts.size == 2) {
+                val ns = TagNamespace.from(parts[0])
+                val value = parts[1].trim()
+                if (ns in TitleCreators.CREATOR_NAMESPACES && value.isNotEmpty()) ns to value else null
+            } else {
+                null
+            }
+        }.distinct()
+
+        // 1. Try resolving TOC artist names against parent anthology tags and EhTagDatabase
+        val tocNames = entry?.names.orEmpty().filter { it.text.isNotBlank() }
+        if (tocNames.isNotEmpty()) {
+            val resolved = LinkedHashSet<Pair<TagNamespace, String>>()
+            tocNames.forEach { name ->
+                resolveName(name.text)?.let { resolved += it }
+            }
+            if (resolved.isNotEmpty()) return resolved.toList()
+        }
+
+        // 2. Try resolving creators parsed from titles (e.g. "[Author] Work", "[Circle (Author)] Work")
+        val parsedTitles = titles.mapNotNull { t -> t.trim().takeIf { it.isNotEmpty() } }
+            .distinct()
+            .map { TitleCreators.parse(it) }
+            .filter { !it.isEmpty }
+        if (parsedTitles.isNotEmpty()) {
+            val resolved = LinkedHashSet<Pair<TagNamespace, String>>()
+            parsedTitles.forEach { parsed ->
+                parsed.groups.forEach { g ->
+                    resolveName(g, listOf(TagNamespace.Group, TagNamespace.Artist))?.let { resolved += it }
+                }
+                parsed.artists.forEach { a ->
+                    resolveName(a, listOf(TagNamespace.Artist, TagNamespace.Cosplayer))?.let { resolved += it }
+                }
+                parsed.singles.forEach { s ->
+                    resolveName(s)?.let { resolved += it }
+                }
+            }
+            if (resolved.isNotEmpty()) {
+                val hasArtist = resolved.any { it.first == TagNamespace.Artist || it.first == TagNamespace.Cosplayer }
+                if (!hasArtist) {
+                    val rawArtists = parsedTitles.firstOrNull { it.artists.isNotEmpty() }?.artists.orEmpty()
+                    val seenKeys = resolved.map { TitleCreators.compactKey(it.second) }.toHashSet()
+                    rawArtists.forEach { a ->
+                        val value = canonicalFallback(a)
+                        if (value.isNotEmpty() && seenKeys.add(TitleCreators.compactKey(value))) {
+                            resolved += TagNamespace.Artist to value
+                        }
+                    }
+                }
+                return resolved.toList()
             }
         }
-        return found.toList()
+
+        // 3. Reuse saved creator tags if already resolved earlier (e.g. on another device with tag DB)
+        if (existingCreators.isNotEmpty()) return existingCreators
+
+        // 4. Fallback: use the author name(s) directly from TOC or title brackets so chapters never lack artist tags
+        if (tocNames.isNotEmpty()) {
+            val nonLatin = tocNames.filter { !it.latin }
+            val chosen = if (nonLatin.isNotEmpty()) nonLatin else tocNames
+            val fallback = LinkedHashSet<Pair<TagNamespace, String>>()
+            val seenKeys = HashSet<String>()
+            chosen.forEach { name ->
+                val value = canonicalFallback(name.text)
+                if (value.isNotEmpty() && seenKeys.add(TitleCreators.compactKey(value))) {
+                    fallback += TagNamespace.Artist to value
+                }
+            }
+            if (fallback.isNotEmpty()) return fallback.toList()
+        }
+
+        val firstParsed = parsedTitles.firstOrNull() ?: return emptyList()
+        val fallback = LinkedHashSet<Pair<TagNamespace, String>>()
+        val seenKeys = HashSet<String>()
+        firstParsed.groups.forEach { g ->
+            val value = canonicalFallback(g)
+            if (value.isNotEmpty() && seenKeys.add(TitleCreators.compactKey(value))) {
+                fallback += TagNamespace.Group to value
+            }
+        }
+        firstParsed.artists.forEach { a ->
+            val value = canonicalFallback(a)
+            if (value.isNotEmpty() && seenKeys.add(TitleCreators.compactKey(value))) {
+                fallback += TagNamespace.Artist to value
+            }
+        }
+        firstParsed.singles.forEach { s ->
+            val value = canonicalFallback(s)
+            if (value.isNotEmpty() && seenKeys.add(TitleCreators.compactKey(value))) {
+                fallback += TagNamespace.Artist to value
+            }
+        }
+        return fallback.toList()
     }
 
     private fun languageTagsOf(parent: GalleryDetail): List<String> =
@@ -254,7 +365,11 @@ object AnthologyChapters {
         val gid = encodeGid(parent.gid, entry.first, entry.last) ?: return null
         val slice = ChapterSlice(gid, parent.gid, entry.first, entry.last)
         val (defaultTitle, jpnTitle) = formatTitles(entry)
-        val artistTags = resolveArtistTags(entry).map { (ns, tag) -> "${ns.value}:$tag" }
+        val artistTags = resolveChapterCreatorTags(
+            entry = entry,
+            parentTagGroups = parent.tagGroups,
+            titles = listOfNotNull(jpnTitle, defaultTitle, entry.title),
+        ).map { (ns, tag) -> "${ns.value}:$tag" }
         val simpleTags = (artistTags + langTags).distinct()
         val isLocalFav = gid in localFavorites
         val favName = if (isLocalFav) FavoriteFolders.localFolderName(gid, toDownload) else null
@@ -505,37 +620,36 @@ object AnthologyChapters {
         val favSlot = if (localFavorited) GalleryInfo.LOCAL_FAVORITED else GalleryInfo.NOT_FAVORITED
         val favName = if (localFavorited) FavoriteFolders.localFolderName(gid) else null
 
-        val artistPairs = matchedEntry?.let(::resolveArtistTags).orEmpty()
+        val resolvedTitle = computedDef ?: listedInfo?.title ?: "P.${slice.first}–${slice.last}"
+        val resolvedTitleJpn = computedJpn ?: listedInfo?.titleJpn ?: resolvedTitle
+        val artistPairs = resolveChapterCreatorTags(
+            entry = matchedEntry,
+            parentTagGroups = parentDetail?.tagGroups.orEmpty(),
+            titles = listOfNotNull(resolvedTitleJpn, resolvedTitle, matchedEntry?.title, listedInfo?.titleJpn, listedInfo?.title),
+            existingSimpleTags = listedInfo?.simpleTags,
+        )
         val langGroups = parentDetail?.tagGroups?.filter { it.namespace == TagNamespace.Language }.orEmpty()
         val tagGroups = buildList {
             if (artistPairs.isNotEmpty()) {
                 artistPairs.groupBy({ it.first }, { it.second }).forEach { (ns, tags) ->
                     add(GalleryTagGroup(ns, tags.distinct().map { GalleryTag(it, PowerStatus.Solid, VoteStatus.None) }))
                 }
-            } else {
-                // Reconstruct artist/group tags from simpleTags when opened cold on a synced device
-                listedInfo?.simpleTags.orEmpty().mapNotNull { raw ->
-                    val parts = raw.split(':', limit = 2)
-                    if (parts.size == 2) TagNamespace.from(parts[0])?.takeIf { it == TagNamespace.Artist || it == TagNamespace.Group }?.let { it to parts[1] } else null
-                }.groupBy({ it.first }, { it.second }).forEach { (ns, tags) ->
-                    add(GalleryTagGroup(ns, tags.distinct().map { GalleryTag(it, PowerStatus.Solid, VoteStatus.None) }))
-                }
             }
             addAll(langGroups)
         }
 
-        val simpleTags = tagGroups.flatMap { g -> g.tags.map { "${g.namespace.value}:${it.text}" } }.distinct()
+        val namespacedSimpleTags = tagGroups.flatMap { g -> g.tags.map { "${g.namespace.value}:${it.text}" } }.distinct()
         val base = BaseGalleryInfo(
             gid = gid,
             token = effectiveToken,
-            title = computedDef ?: listedInfo?.title ?: "P.${slice.first}–${slice.last}",
-            titleJpn = computedJpn ?: listedInfo?.titleJpn ?: computedDef ?: listedInfo?.title ?: "P.${slice.first}–${slice.last}",
+            title = resolvedTitle,
+            titleJpn = resolvedTitleJpn,
             thumbKey = thumbKeyOf(slice.parentGid, effectiveToken, slice.first),
             category = parentDetail?.category ?: listedInfo?.category ?: 0,
             posted = parentDetail?.posted ?: listedInfo?.posted,
             uploader = if (matchedEntry != null) uploaderLabel(matchedIndex, matchedEntry) else listedInfo?.uploader ?: "P.${slice.first}–${slice.last}",
             rating = parentDetail?.rating ?: listedInfo?.rating ?: 0f,
-            simpleTags = simpleTags.ifEmpty { listedInfo?.simpleTags },
+            simpleTags = namespacedSimpleTags.ifEmpty { listedInfo?.simpleTags },
             pages = slice.pageCount,
             simpleLanguage = parentDetail?.simpleLanguage ?: listedInfo?.simpleLanguage,
             favoriteSlot = favSlot,
@@ -555,10 +669,14 @@ object AnthologyChapters {
             previewList = previews,
         ).apply {
             fillInfo()
+            simpleTags = namespacedSimpleTags.ifEmpty { listedInfo?.simpleTags }
             favoriteSlot = favSlot
             favoriteName = favName
             if (simpleLanguage == null && parentDetail?.simpleLanguage != null) {
                 simpleLanguage = parentDetail.simpleLanguage
+            }
+            if (localFavorited && namespacedSimpleTags.isNotEmpty() && listedInfo?.simpleTags != simpleTags) {
+                runSuspendCatching { EhDB.putGalleryInfo(asEntity()) }
             }
         }
     }

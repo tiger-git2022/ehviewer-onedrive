@@ -45,20 +45,26 @@ fun wnacgLanguage(cate: Int): String? = when (cate) {
 /** The categories of E-Hentai the site has albums of. */
 const val WNACG_CATEGORIES = EhUtils.DOUJINSHI or EhUtils.MANGA or EhUtils.ARTIST_CG or EhUtils.COSPLAY or EhUtils.MISC
 
-fun Wnacg.Album.toGalleryInfo() = BaseGalleryInfo(
-    gid = wnacgGid(aid),
-    token = WNACG_TOKEN,
-    title = title,
-    thumbKey = cover,
-    category = wnacgCategory(category),
-    posted = created.takeIf { it > 0 }?.let(ParserUtils::formatDate),
-    rating = 0f,
-    pages = pages,
-).apply {
-    generateSLang()
-    when (wnacgLanguage(category)) {
-        "ZH" -> simpleLanguage = "ZH"
-        "EN" -> simpleLanguage = "EN"
-        "JA" -> simpleLanguage = null
+fun Wnacg.Album.toGalleryInfo(): BaseGalleryInfo {
+    val creatorTags = wnacgTagGroups(title, emptyList(), category)
+        .flatMap { group -> group.tags.map { "${group.namespace.value}:${it.text}" } }
+        .distinct()
+    return BaseGalleryInfo(
+        gid = wnacgGid(aid),
+        token = WNACG_TOKEN,
+        title = title,
+        thumbKey = cover,
+        category = wnacgCategory(category),
+        posted = created.takeIf { it > 0 }?.let(ParserUtils::formatDate),
+        rating = 0f,
+        simpleTags = creatorTags.ifEmpty { null },
+        pages = pages,
+    ).apply {
+        generateSLang()
+        when (wnacgLanguage(category)) {
+            "ZH" -> simpleLanguage = "ZH"
+            "EN" -> simpleLanguage = "EN"
+            "JA" -> simpleLanguage = null
+        }
     }
 }

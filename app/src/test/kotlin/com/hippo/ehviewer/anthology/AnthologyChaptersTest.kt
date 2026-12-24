@@ -1,6 +1,11 @@
 package com.hippo.ehviewer.anthology
 
 import com.ehviewer.core.model.BaseGalleryInfo
+import com.ehviewer.core.model.GalleryTag
+import com.ehviewer.core.model.GalleryTagGroup
+import com.ehviewer.core.model.PowerStatus
+import com.ehviewer.core.model.TagNamespace
+import com.ehviewer.core.model.VoteStatus
 import com.hippo.ehviewer.chapters.ChapterTitles
 import com.hippo.ehviewer.client.keyToUrl
 import com.hippo.ehviewer.sync.GidShards
@@ -125,5 +130,106 @@ class AnthologyChaptersTest {
         assertEquals(1, AnthologyChapters.entryIndexForPage(entries, 635))
         assertEquals(-1, AnthologyChapters.entryIndexForPage(entries, 0))
         assertEquals(-1, AnthologyChapters.entryIndexForPage(entries, 641))
+    }
+
+    @Test
+    fun resolvesChapterArtistTagsFromParentTagsTocFallbackAndTitles() {
+        val parentTags = listOf(
+            GalleryTagGroup(
+                TagNamespace.Artist,
+                listOf(
+                    GalleryTag("matsuzawa muni", PowerStatus.Solid, VoteStatus.None),
+                    GalleryTag("doumou", PowerStatus.Solid, VoteStatus.None),
+                ),
+            ),
+        )
+        // 1. Matches parent anthology's artist tag even when EhTagDatabase is unavailable (including reversed order)
+        val entryFromParent = TocEntry(
+            label = "049",
+            first = 49,
+            last = 68,
+            names = listOf(TocName("Muni Matsuzawa", 0, 14), TocName("松沢夢丹", 17, 21)),
+            title = "乳辱エージェント",
+            lineStart = 0,
+            lineEnd = 40,
+        )
+        assertEquals(
+            listOf(TagNamespace.Artist to "matsuzawa muni"),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = entryFromParent,
+                parentTagGroups = parentTags,
+                titles = listOf("[松沢夢丹] 乳辱エージェント", "[Muni Matsuzawa] 乳辱エージェント"),
+                findTag = { _, _ -> null },
+                getTranslation = { _, _ -> null },
+            ),
+        )
+
+        // 2. Falls back to TOC written artist name when neither parent nor EhTagDatabase knows it (without duplicating latin+CJK)
+        val unknownEntry = TocEntry(
+            label = "070",
+            first = 70,
+            last = 90,
+            names = listOf(TocName("New Author", 0, 10), TocName("新作者", 13, 16)),
+            title = "作品B",
+            lineStart = 0,
+            lineEnd = 30,
+        )
+        assertEquals(
+            listOf(TagNamespace.Artist to "新作者"),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = unknownEntry,
+                parentTagGroups = emptyList(),
+                titles = listOf("[新作者] 作品B", "[New Author] 作品B"),
+                findTag = { _, _ -> null },
+                getTranslation = { _, _ -> null },
+            ),
+        )
+
+        // 3. Extracts artist from chapter title when opened cold (matchedEntry == null) or TOC had no separate names
+        assertEquals(
+            listOf(TagNamespace.Artist to "matsuzawa muni"),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = null,
+                parentTagGroups = emptyList(),
+                titles = listOf("[松沢夢丹] 乳辱エージェント", "[Matsuzawa Muni] 乳辱エージェント"),
+                findTag = { ns, name ->
+                    if (ns == TagNamespace.Artist && (name == "松沢夢丹" || name.equals("Matsuzawa Muni", true))) {
+                        "matsuzawa muni"
+                    } else {
+                        null
+                    }
+                },
+                getTranslation = { _, _ -> null },
+            ),
+        )
+
+        // 4. Cold open without DB or parent still extracts author from "[Author] Title" instead of leaving tags empty
+        assertEquals(
+            listOf(TagNamespace.Artist to "未知作者"),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = null,
+                parentTagGroups = emptyList(),
+                titles = listOf("[未知作者] 作品C", "[Unknown Author] 作品C"),
+                findTag = { _, _ -> null },
+                getTranslation = { _, _ -> null },
+            ),
+        )
+
+        // 5. Preserves fallback artist when [Circle (Artist)] resolves only Circle in DB
+        assertEquals(
+            listOf(
+                TagNamespace.Group to "kurohonyasan",
+                TagNamespace.Artist to "新画师",
+            ),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = null,
+                parentTagGroups = emptyList(),
+                titles = listOf("[くろほんやさん (新画师)] 作品D"),
+                findTag = { ns, name ->
+                    if (ns == TagNamespace.Group && name == "くろほんやさん") "kurohonyasan" else null
+                },
+                getTranslation = { _, _ -> null },
+            ),
+        )
     }
 }

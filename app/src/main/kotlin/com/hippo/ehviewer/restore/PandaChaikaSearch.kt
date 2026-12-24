@@ -106,7 +106,11 @@ data class PandaChaikaQuery(val title: String?, val tags: List<String>, val uplo
                 ListUrlBuilder.MODE_TAG -> {
                     val ns = keyword.substringBefore(':', "")
                     val value = keyword.substringAfter(':')
-                    PandaChaikaQuery(null, listOf(if (ns.isEmpty()) value else "${NAMESPACES[ns] ?: ns}:$value"), null)
+                    if (value.any { it.code > 0x7f }) {
+                        PandaChaikaQuery(value, emptyList(), null)
+                    } else {
+                        PandaChaikaQuery(null, listOf(if (ns.isEmpty()) value else "${NAMESPACES[ns] ?: ns}:$value"), null)
+                    }
                 }
                 ListUrlBuilder.MODE_UPLOADER -> PandaChaikaQuery(null, emptyList(), keyword)
                 else -> null

@@ -217,31 +217,47 @@ data class ListUrlBuilder(
                 }
             }
         }.buildString()
-        MODE_UPLOADER, MODE_TAG -> languageSearchTag(language)?.let { langTag ->
-            // Fork: a tag or an uploader in one language is a search, the tag pages have no language filter
-            ehUrl {
-                val tag = requireNotNull(keyword)
-                val term = if (mode == MODE_UPLOADER) {
-                    "uploader:\"$tag\""
-                } else {
-                    val ns = tag.substringBefore(':', "")
-                    val value = tag.substringAfter(':')
-                    if (ns.isEmpty()) "\"$value$\"" else "$ns:\"$value$\""
-                }
-                addQueryParameter("f_search", "$term $langTag")
-                addQueryParameterIfNotBlank("prev", prev)
-                addQueryParameterIfNotBlank("next", next)
-                addQueryParameterIfNotBlank("seek", jumpTo)
-                addQueryParameterIfNotBlank("range", range.takeIf { it > 0 }?.toString())
-            }.buildString()
-        } ?: run {
-            val path = if (mode == MODE_UPLOADER) "uploader" else "tag"
-            ehUrl([path, requireNotNull(keyword)]) {
-                addQueryParameterIfNotBlank("prev", prev)
-                addQueryParameterIfNotBlank("next", next)
-                addQueryParameterIfNotBlank("seek", jumpTo)
-                addQueryParameterIfNotBlank("range", range.takeIf { it > 0 }?.toString())
-            }.buildString()
+        MODE_UPLOADER, MODE_TAG -> {
+            val rawKeyword = requireNotNull(keyword)
+            val tagValue = if (mode == MODE_TAG) rawKeyword.substringAfter(':') else rawKeyword
+            val nonAsciiTag = mode == MODE_TAG && tagValue.any { it.code > 0x7f }
+            val langTag = languageSearchTag(language)
+            if (nonAsciiTag) {
+                // Fork: E-Hentai tags are ASCII only; fall back to a title keyword search so tapping an untranslated
+                // CJK artist/group tag (from 紳士漫畫 or split chapters) still matches E-Hentai titles while WnacgQuery
+                // keeps strict bracket matching via MODE_TAG.
+                ehUrl {
+                    val term = if (' ' in tagValue) "\"$tagValue\"" else tagValue
+                    addQueryParameter("f_search", if (langTag != null) "$term $langTag" else term)
+                    addQueryParameterIfNotBlank("prev", prev)
+                    addQueryParameterIfNotBlank("next", next)
+                    addQueryParameterIfNotBlank("seek", jumpTo)
+                    addQueryParameterIfNotBlank("range", range.takeIf { it > 0 }?.toString())
+                }.buildString()
+            } else if (langTag != null) {
+                // Fork: a tag or an uploader in one language is a search, the tag pages have no language filter
+                ehUrl {
+                    val term = if (mode == MODE_UPLOADER) {
+                        "uploader:\"$rawKeyword\""
+                    } else {
+                        val ns = rawKeyword.substringBefore(':', "")
+                        if (ns.isEmpty()) "\"$tagValue$\"" else "$ns:\"$tagValue$\""
+                    }
+                    addQueryParameter("f_search", "$term $langTag")
+                    addQueryParameterIfNotBlank("prev", prev)
+                    addQueryParameterIfNotBlank("next", next)
+                    addQueryParameterIfNotBlank("seek", jumpTo)
+                    addQueryParameterIfNotBlank("range", range.takeIf { it > 0 }?.toString())
+                }.buildString()
+            } else {
+                val path = if (mode == MODE_UPLOADER) "uploader" else "tag"
+                ehUrl([path, rawKeyword]) {
+                    addQueryParameterIfNotBlank("prev", prev)
+                    addQueryParameterIfNotBlank("next", next)
+                    addQueryParameterIfNotBlank("seek", jumpTo)
+                    addQueryParameterIfNotBlank("range", range.takeIf { it > 0 }?.toString())
+                }.buildString()
+            }
         }
         MODE_WHATS_HOT -> EhUrl.popularUrl
         MODE_IMAGE_SEARCH -> ehUrl {
