@@ -18,6 +18,8 @@ import com.ehviewer.core.model.V1GalleryPreview
 import com.ehviewer.core.model.VoteStatus
 import com.ehviewer.core.util.logcat
 import com.hippo.ehviewer.chapters.Wnacg
+import com.hippo.ehviewer.client.EhTagDatabase
+import com.hippo.ehviewer.client.TitleCreators
 import com.hippo.ehviewer.client.data.fillInfo
 import com.hippo.ehviewer.client.parser.ParserUtils
 import com.hippo.ehviewer.download.DownloadManager
@@ -34,10 +36,11 @@ suspend fun wnacgDetail(gid: Long, info: GalleryInfo?): GalleryDetail {
     val aid = -gid
     val album = Wnacg.album(aid)
     val created = album.created.takeIf { it > 0 }?.let(ParserUtils::formatDate)
+    val title = album.title.ifBlank { info?.title }
     val base = BaseGalleryInfo(
         gid = gid,
         token = WNACG_TOKEN,
-        title = album.title.ifBlank { info?.title },
+        title = title,
         thumbKey = album.cover ?: info?.thumbKey ?: album.thumbnails.firstOrNull()?.second,
         category = if (album.category > 0) wnacgCategory(album.category) else info?.category ?: wnacgCategory(0),
         // The list tells the time to the minute, the page only the day
@@ -47,9 +50,8 @@ suspend fun wnacgDetail(gid: Long, info: GalleryInfo?): GalleryDetail {
         pages = album.pages.takeIf { it > 0 } ?: info?.pages ?: album.thumbnails.size,
         favoriteSlot = info?.favoriteSlot ?: GalleryInfo.NOT_FAVORITED,
     )
-    val tagGroups = album.tags.takeIf { it.isNotEmpty() }?.let { tags ->
-        listOf(GalleryTagGroup(TagNamespace.Temp, tags.map { GalleryTag(it, PowerStatus.Active, VoteStatus.None) }))
-    }.orEmpty()
+    val tagGroups = wnacgTagGroups(title.orEmpty(), album.tags, album.category)
+    val namespacedSimpleTags = tagGroups.flatMap { group -> group.tags.map { "${group.namespace.value}:${it.text}" } }.distinct()
     val language = when (wnacgLanguage(album.category)) {
         "ZH" -> "Chinese"
         "EN" -> "English"
@@ -69,8 +71,141 @@ suspend fun wnacgDetail(gid: Long, info: GalleryInfo?): GalleryDetail {
         previewList = wnacgPreviews(album.thumbnails),
     ).apply {
         fillInfo()
+        simpleTags = namespacedSimpleTags.ifEmpty { info?.simpleTags }
         // Its language is the one of its category, also for a title that tells another
         if (language == "Japanese") simpleLanguage = null
+    }
+}
+
+/**
+ * Fork: splits flat 紳士漫畫 [rawTags] (which previously all landed in [TagNamespace.Temp]) into [TagNamespace.Group],
+ * [TagNamespace.Artist], [TagNamespace.Cosplayer], and remaining [TagNamespace.Temp] tags, also extracting creators
+ * from [title] when [rawTags] omitted them.
+ */
+internal fun wnacgTagGroups(
+    title: String,
+    rawTags: List<String>,
+    category: Int = 0,
+    findTag: (TagNamespace, String) -> String? = EhTagDatabase::findTag,
+    isNonCreatorInDb: (String) -> Boolean = EhTagDatabase::hasNonCreatorTag,
+): List<GalleryTagGroup> {
+    val parsed = TitleCreators.parse(title)
+    val isCosplay = category == 3
+    val titleGroupKeys = parsed.groups.map(TitleCreators::compactKey).toSet()
+    val titleArtistKeys = parsed.artists.map(TitleCreators::compactKey).toSet()
+    val titleSingleKeys = parsed.singles.map(TitleCreators::compactKey).toSet()
+
+    val groups = LinkedHashSet<String>()
+    val artists = LinkedHashSet<String>()
+    val cosplayers = LinkedHashSet<String>()
+    val addedKeys = HashSet<String>()
+    val remainingTemp = ArrayList<String>()
+
+    fun canonicalFallback(raw: String): String {
+        val trimmed = raw.trim()
+        return if (trimmed.all { it.code <= 0x7f }) trimmed.lowercase() else trimmed
+    }
+
+    fun addCreator(ns: TagNamespace, tag: String, sourceRaw: String) {
+        val bucket = when (ns) {
+            TagNamespace.Group -> groups
+            TagNamespace.Cosplayer -> cosplayers
+            else -> artists
+        }
+        val tagKey = TitleCreators.compactKey(tag)
+        val sourceKey = TitleCreators.compactKey(sourceRaw)
+        if (tagKey !in addedKeys) {
+            bucket += tag
+            addedKeys += tagKey
+        }
+        addedKeys += sourceKey
+    }
+
+    fun resolveWithOrder(raw: String, order: List<TagNamespace>): Pair<TagNamespace, String>? {
+        for (ns in order) {
+            val found = runCatching { findTag(ns, raw) }.getOrNull()
+            if (found != null) return ns to found
+        }
+        return null
+    }
+
+    val artistOrder = if (isCosplay) {
+        listOf(TagNamespace.Cosplayer, TagNamespace.Artist)
+    } else {
+        listOf(TagNamespace.Artist, TagNamespace.Cosplayer)
+    }
+    val singleOrder = if (isCosplay) {
+        listOf(TagNamespace.Cosplayer, TagNamespace.Artist, TagNamespace.Group)
+    } else {
+        listOf(TagNamespace.Artist, TagNamespace.Group, TagNamespace.Cosplayer)
+    }
+    val groupOrder = listOf(TagNamespace.Group, TagNamespace.Artist)
+
+    // Pass 1: classify flat wnacg tags, moving identified creators out of Temp
+    for (raw in rawTags) {
+        val tag = raw.trim()
+        if (tag.isEmpty()) continue
+        val key = TitleCreators.compactKey(tag)
+        when {
+            key in titleArtistKeys -> {
+                val (ns, resolved) = resolveWithOrder(tag, artistOrder)
+                    ?: ((if (isCosplay) TagNamespace.Cosplayer else TagNamespace.Artist) to canonicalFallback(tag))
+                addCreator(ns, resolved, tag)
+            }
+            key in titleGroupKeys -> {
+                val (ns, resolved) = resolveWithOrder(tag, groupOrder)
+                    ?: (TagNamespace.Group to canonicalFallback(tag))
+                addCreator(ns, resolved, tag)
+            }
+            key in titleSingleKeys -> {
+                val (ns, resolved) = resolveWithOrder(tag, singleOrder)
+                    ?: ((if (isCosplay) TagNamespace.Cosplayer else TagNamespace.Artist) to canonicalFallback(tag))
+                addCreator(ns, resolved, tag)
+            }
+            tag.length >= 2 && !TitleCreators.isNonCreatorTag(tag) && !runCatching { isNonCreatorInDb(tag) }.getOrDefault(false) -> {
+                val matched = resolveWithOrder(tag, singleOrder)
+                if (matched != null) {
+                    addCreator(matched.first, matched.second, tag)
+                } else {
+                    remainingTemp += tag
+                }
+            }
+            else -> remainingTemp += tag
+        }
+    }
+
+    // Pass 2: include creators from the title's leading bracket if wnacg tags did not list them
+    for (group in parsed.groups) {
+        if (TitleCreators.compactKey(group) in addedKeys) continue
+        val (ns, resolved) = resolveWithOrder(group, groupOrder) ?: (TagNamespace.Group to canonicalFallback(group))
+        addCreator(ns, resolved, group)
+    }
+    for (artist in parsed.artists) {
+        if (TitleCreators.compactKey(artist) in addedKeys) continue
+        val (ns, resolved) = resolveWithOrder(artist, artistOrder)
+            ?: ((if (isCosplay) TagNamespace.Cosplayer else TagNamespace.Artist) to canonicalFallback(artist))
+        addCreator(ns, resolved, artist)
+    }
+    for (single in parsed.singles) {
+        if (TitleCreators.compactKey(single) in addedKeys) continue
+        val (ns, resolved) = resolveWithOrder(single, singleOrder)
+            ?: ((if (isCosplay) TagNamespace.Cosplayer else TagNamespace.Artist) to canonicalFallback(single))
+        addCreator(ns, resolved, single)
+    }
+
+    return buildList {
+        if (groups.isNotEmpty()) {
+            add(GalleryTagGroup(TagNamespace.Group, groups.map { GalleryTag(it, PowerStatus.Active, VoteStatus.None) }))
+        }
+        if (artists.isNotEmpty()) {
+            add(GalleryTagGroup(TagNamespace.Artist, artists.map { GalleryTag(it, PowerStatus.Active, VoteStatus.None) }))
+        }
+        if (cosplayers.isNotEmpty()) {
+            add(GalleryTagGroup(TagNamespace.Cosplayer, cosplayers.map { GalleryTag(it, PowerStatus.Active, VoteStatus.None) }))
+        }
+        if (remainingTemp.isNotEmpty()) {
+            add(GalleryTagGroup(TagNamespace.Temp, remainingTemp.distinct().map { GalleryTag(it, PowerStatus.Active, VoteStatus.None) }))
+        }
     }
 }
 

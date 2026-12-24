@@ -196,7 +196,10 @@ fun AnimatedVisibilityScope.GalleryListScreen(
         val keyword = urlBuilder.keyword?.let { keyword ->
             when (urlBuilder.mode) {
                 MODE_UPLOADER -> "uploader:\"$keyword\""
-                MODE_TAG -> wrapTagKeyword(keyword)
+                MODE_TAG -> {
+                    val value = keyword.substringAfter(':')
+                    if (value.any { it.code > 0x7f }) value else wrapTagKeyword(keyword)
+                }
                 MODE_TOPLIST -> ""
                 else -> keyword
             }
