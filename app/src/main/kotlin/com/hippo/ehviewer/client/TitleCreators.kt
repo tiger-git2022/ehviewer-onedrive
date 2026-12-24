@@ -110,8 +110,8 @@ object TitleCreators {
                 val outer = parts.groupValues[1].trim()
                 val inner = parts.groupValues[2].trim()
                 if (outer.isNotEmpty() && inner.isNotEmpty()) {
-                    if (isNonCreatorBracket(outer)) return@repeat
-                    if (isNonCreatorBracket(inner)) {
+                    if (isNonCreatorTag(outer)) return@repeat
+                    if (isNonCreatorTag(inner)) {
                         val singles = splitNames(outer)
                         if (singles.isNotEmpty()) return ParsedCreators(singles = singles)
                     } else {
@@ -124,7 +124,7 @@ object TitleCreators {
                     return@repeat
                 }
             }
-            if (isNonCreatorBracket(inside)) return@repeat
+            if (isNonCreatorTag(inside)) return@repeat
             val singles = splitNames(inside)
             if (singles.isNotEmpty()) return ParsedCreators(singles = singles)
         }
@@ -134,7 +134,7 @@ object TitleCreators {
     private fun splitNames(raw: String): List<String> = raw
         .split(NAME_SEPARATORS)
         .map { it.trim() }
-        .filter { it.isNotEmpty() && !isNonCreatorBracket(it) }
+        .filter { it.isNotEmpty() && !isNonCreatorTag(it) }
         .distinctBy(::compactKey)
 
     /**

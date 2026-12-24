@@ -231,5 +231,60 @@ class AnthologyChaptersTest {
                 getTranslation = { _, _ -> null },
             ),
         )
+
+        // 6. Preserves unresolved co-authors when a multi-author TOC entry only partially matches
+        val coAuthorEntry = TocEntry(
+            label = "100",
+            first = 100,
+            last = 120,
+            names = listOf(TocName("松沢夢丹", 0, 4), TocName("新合作作者", 7, 12)),
+            title = "合作作品",
+            lineStart = 0,
+            lineEnd = 30,
+        )
+        assertEquals(
+            listOf(
+                TagNamespace.Artist to "matsuzawa muni",
+                TagNamespace.Artist to "新合作作者",
+            ),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = coAuthorEntry,
+                parentTagGroups = emptyList(),
+                titles = listOf("[松沢夢丹] 合作作品"),
+                findTag = { ns, name ->
+                    if (ns == TagNamespace.Artist && name == "松沢夢丹") "matsuzawa muni" else null
+                },
+                getTranslation = { _, _ -> null },
+            ),
+        )
+
+        // 7. Preserves unresolved second artist in a two-artist romanized/CJK TOC entry without duplicating the matched pair
+        val pairedCoAuthorEntry = TocEntry(
+            label = "121",
+            first = 121,
+            last = 140,
+            names = listOf(
+                TocName("Matsuzawa Muni", 0, 14),
+                TocName("松沢夢丹", 17, 21),
+                TocName("New Coauthor", 24, 36),
+                TocName("新合作作者", 39, 44),
+            ),
+            title = "合作作品2",
+            lineStart = 0,
+            lineEnd = 55,
+        )
+        assertEquals(
+            listOf(
+                TagNamespace.Artist to "matsuzawa muni",
+                TagNamespace.Artist to "新合作作者",
+            ),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = pairedCoAuthorEntry,
+                parentTagGroups = parentTags,
+                titles = listOf("[松沢夢丹] 合作作品2"),
+                findTag = { _, _ -> null },
+                getTranslation = { _, _ -> null },
+            ),
+        )
     }
 }

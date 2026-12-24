@@ -261,10 +261,49 @@ object AnthologyChapters {
         val tocNames = entry?.names.orEmpty().filter { it.text.isNotBlank() }
         if (tocNames.isNotEmpty()) {
             val resolved = LinkedHashSet<Pair<TagNamespace, String>>()
-            tocNames.forEach { name ->
-                resolveName(name.text)?.let { resolved += it }
+            val matchedIndices = HashSet<Int>()
+            tocNames.forEachIndexed { idx, name ->
+                resolveName(name.text)?.let {
+                    resolved += it
+                    matchedIndices += idx
+                }
             }
-            if (resolved.isNotEmpty()) return resolved.toList()
+            if (resolved.isNotEmpty()) {
+                val nonLatinCount = tocNames.count { !it.latin }
+                val latinCount = tocNames.size - nonLatinCount
+                val expectedArtists = if (nonLatinCount > 0 && latinCount > 0) {
+                    maxOf(nonLatinCount, latinCount)
+                } else {
+                    tocNames.size
+                }
+                if (resolved.size < expectedArtists) {
+                    val unmatched = tocNames.indices.filter { idx ->
+                        if (idx in matchedIndices) return@filter false
+                        val script = tocNames[idx].latin
+                        // Skip the unpaired alias immediately adjacent to a matched opposite-script name of the same artist
+                        val pairedPrev = (idx - 1) in matchedIndices && tocNames[idx - 1].latin != script
+                        val pairedNext = (idx + 1) in matchedIndices && tocNames[idx + 1].latin != script
+                        !pairedPrev && !pairedNext
+                    }.map { tocNames[it] }
+                    val preferred = if (nonLatinCount > 0) {
+                        unmatched.filter { !it.latin }.ifEmpty { unmatched }
+                    } else {
+                        unmatched
+                    }
+                    val seenKeys = resolved.map { TitleCreators.compactKey(it.second) }.toHashSet()
+                    val remainingSlots = expectedArtists - resolved.size
+                    var added = 0
+                    for (name in preferred) {
+                        if (added >= remainingSlots) break
+                        val value = canonicalFallback(name.text)
+                        if (value.isNotEmpty() && seenKeys.add(TitleCreators.compactKey(value))) {
+                            resolved += TagNamespace.Artist to value
+                            added++
+                        }
+                    }
+                }
+                return resolved.toList()
+            }
         }
 
         // 2. Try resolving creators parsed from titles (e.g. "[Author] Work", "[Circle (Author)] Work")
