@@ -251,7 +251,7 @@ object AnthologyChapters {
             if (parts.size == 2) {
                 val ns = TagNamespace.from(parts[0])
                 val value = parts[1].trim()
-                if (ns in TitleCreators.CREATOR_NAMESPACES && value.isNotEmpty()) ns to value else null
+                if (ns != null && ns in TitleCreators.CREATOR_NAMESPACES && value.isNotEmpty()) ns to value else null
             } else {
                 null
             }

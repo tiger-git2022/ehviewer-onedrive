@@ -81,7 +81,7 @@ object EhTagDatabase : CoroutineScope {
         val wanted = name.trim()
         if (wanted.isEmpty()) return null
         val cacheKey = "$prefix:${TitleCreators.normalizeSpaces(wanted)}"
-        synchronized(findTagCache) { findTagCache[cacheKey] }?.let { return it.takeUnless { it == NOT_FOUND } }
+        synchronized(findTagCache) { findTagCache[cacheKey] }?.let { cached -> return cached.takeUnless { it == NOT_FOUND } }
         val found = TitleCreators.matchTagMap(tags, wanted)
         synchronized(findTagCache) { findTagCache[cacheKey] = found ?: NOT_FOUND }
         return found
