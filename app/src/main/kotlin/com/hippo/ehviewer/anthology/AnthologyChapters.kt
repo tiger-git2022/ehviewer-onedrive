@@ -293,20 +293,26 @@ object AnthologyChapters {
                             }
                         }
                     }
-                    // Unequal mixed counts: preserve unmatched entries in the script that has unmatched distinct slots
+                    // Unequal mixed counts: each opposite-script match not already matched in the dominant script
+                    // can account for at most one adjacent unmatched entry; keep the remaining unmatched co-authors
                     else -> {
                         val expectedArtists = maxOf(latinIndices.size, nonLatinIndices.size)
                         val remainingSlots = (expectedArtists - resolved.size).coerceAtLeast(0)
                         if (remainingSlots > 0) {
                             val dominant = if (nonLatinIndices.size > latinIndices.size) nonLatinIndices else latinIndices
-                            val unmatched = dominant.filter { idx ->
-                                if (resolvedByIdx[idx] != null) return@filter false
-                                val script = tocNames[idx].latin
-                                val pairedPrev = idx > 0 && resolvedByIdx[idx - 1] != null && tocNames[idx - 1].latin != script
-                                val pairedNext = idx + 1 < tocNames.size && resolvedByIdx[idx + 1] != null && tocNames[idx + 1].latin != script
-                                !pairedPrev && !pairedNext
+                            val other = if (dominant === nonLatinIndices) latinIndices else nonLatinIndices
+                            val dominantResolved = dominant.mapNotNull { resolvedByIdx[it] }.toSet()
+                            val absorbed = HashSet<Int>()
+                            for (oIdx in other) {
+                                val tag = resolvedByIdx[oIdx] ?: continue
+                                if (tag in dominantResolved) continue
+                                val candidate = listOf(oIdx - 1, oIdx + 1)
+                                    .firstOrNull { it in dominant && resolvedByIdx[it] == null && it !in absorbed }
+                                if (candidate != null) absorbed += candidate
                             }
-                            unmatched.take(remainingSlots).forEach { addFallback(tocNames[it].text) }
+                            dominant.filter { resolvedByIdx[it] == null && it !in absorbed }
+                                .take(remainingSlots)
+                                .forEach { addFallback(tocNames[it].text) }
                         }
                     }
                 }

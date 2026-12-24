@@ -315,5 +315,35 @@ class AnthologyChaptersTest {
                 getTranslation = { _, _ -> null },
             ),
         )
+
+        // 9. Preserves unmatched co-author in unequal mixed-script list ("A / B / A-JP")
+        val unequalMixedEntry = TocEntry(
+            label = "161",
+            first = 161,
+            last = 180,
+            names = listOf(
+                TocName("Matsuzawa Muni", 0, 14),
+                TocName("New Coauthor", 17, 29),
+                TocName("松沢夢丹", 32, 36),
+            ),
+            title = "合作作品4",
+            lineStart = 0,
+            lineEnd = 45,
+        )
+        assertEquals(
+            listOf(
+                TagNamespace.Artist to "matsuzawa muni",
+                TagNamespace.Artist to "new coauthor",
+            ),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = unequalMixedEntry,
+                parentTagGroups = parentTags,
+                titles = listOf("[松沢夢丹] 合作作品4"),
+                findTag = { ns, name ->
+                    if (ns == TagNamespace.Artist && (name == "松沢夢丹" || name == "Matsuzawa Muni")) "matsuzawa muni" else null
+                },
+                getTranslation = { _, _ -> null },
+            ),
+        )
     }
 }
