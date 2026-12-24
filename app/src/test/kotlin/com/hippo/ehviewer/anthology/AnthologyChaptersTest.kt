@@ -286,5 +286,34 @@ class AnthologyChaptersTest {
                 getTranslation = { _, _ -> null },
             ),
         )
+
+        // 8. Handles grouped romanized-then-CJK co-authors ("A / B / A-JP / B-JP") without duplicating A as A-JP
+        val groupedCoAuthorEntry = TocEntry(
+            label = "141",
+            first = 141,
+            last = 160,
+            names = listOf(
+                TocName("Matsuzawa Muni", 0, 14),
+                TocName("New Coauthor", 17, 29),
+                TocName("松沢夢丹", 32, 36),
+                TocName("新合作作者", 39, 44),
+            ),
+            title = "合作作品3",
+            lineStart = 0,
+            lineEnd = 55,
+        )
+        assertEquals(
+            listOf(
+                TagNamespace.Artist to "matsuzawa muni",
+                TagNamespace.Artist to "新合作作者",
+            ),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = groupedCoAuthorEntry,
+                parentTagGroups = parentTags,
+                titles = listOf("[松沢夢丹] 合作作品3"),
+                findTag = { _, _ -> null },
+                getTranslation = { _, _ -> null },
+            ),
+        )
     }
 }

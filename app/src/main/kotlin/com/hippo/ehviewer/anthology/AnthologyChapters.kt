@@ -260,45 +260,53 @@ object AnthologyChapters {
         // 1. Try resolving TOC artist names against parent anthology tags and EhTagDatabase
         val tocNames = entry?.names.orEmpty().filter { it.text.isNotBlank() }
         if (tocNames.isNotEmpty()) {
+            val resolvedByIdx = tocNames.map { resolveName(it.text) }
             val resolved = LinkedHashSet<Pair<TagNamespace, String>>()
-            val matchedIndices = HashSet<Int>()
-            tocNames.forEachIndexed { idx, name ->
-                resolveName(name.text)?.let {
-                    resolved += it
-                    matchedIndices += idx
-                }
-            }
+            resolvedByIdx.forEach { it?.let { pair -> resolved += pair } }
             if (resolved.isNotEmpty()) {
-                val nonLatinCount = tocNames.count { !it.latin }
-                val latinCount = tocNames.size - nonLatinCount
-                val expectedArtists = if (nonLatinCount > 0 && latinCount > 0) {
-                    maxOf(nonLatinCount, latinCount)
-                } else {
-                    tocNames.size
-                }
-                if (resolved.size < expectedArtists) {
-                    val unmatched = tocNames.indices.filter { idx ->
-                        if (idx in matchedIndices) return@filter false
-                        val script = tocNames[idx].latin
-                        // Skip the unpaired alias immediately adjacent to a matched opposite-script name of the same artist
-                        val pairedPrev = (idx - 1) in matchedIndices && tocNames[idx - 1].latin != script
-                        val pairedNext = (idx + 1) in matchedIndices && tocNames[idx + 1].latin != script
-                        !pairedPrev && !pairedNext
-                    }.map { tocNames[it] }
-                    val preferred = if (nonLatinCount > 0) {
-                        unmatched.filter { !it.latin }.ifEmpty { unmatched }
-                    } else {
-                        unmatched
+                val latinIndices = tocNames.indices.filter { tocNames[it].latin }
+                val nonLatinIndices = tocNames.indices.filter { !tocNames[it].latin }
+                val seenKeys = resolved.map { TitleCreators.compactKey(it.second) }.toHashSet()
+
+                fun addFallback(raw: String) {
+                    val value = canonicalFallback(raw)
+                    if (value.isNotEmpty() && seenKeys.add(TitleCreators.compactKey(value))) {
+                        resolved += TagNamespace.Artist to value
                     }
-                    val seenKeys = resolved.map { TitleCreators.compactKey(it.second) }.toHashSet()
-                    val remainingSlots = expectedArtists - resolved.size
-                    var added = 0
-                    for (name in preferred) {
-                        if (added >= remainingSlots) break
-                        val value = canonicalFallback(name.text)
-                        if (value.isNotEmpty() && seenKeys.add(TitleCreators.compactKey(value))) {
-                            resolved += TagNamespace.Artist to value
-                            added++
+                }
+
+                when {
+                    // All one script: each entry is a distinct creator
+                    latinIndices.isEmpty() || nonLatinIndices.isEmpty() -> {
+                        tocNames.indices.forEach { idx ->
+                            if (resolvedByIdx[idx] == null) addFallback(tocNames[idx].text)
+                        }
+                    }
+                    // Equal latin & non-latin counts: k-th latin pairs with k-th non-latin in both
+                    // interleaved ("A / A-JP / B / B-JP") and grouped ("A / B / A-JP / B-JP") layouts
+                    latinIndices.size == nonLatinIndices.size -> {
+                        for (k in latinIndices.indices) {
+                            val lIdx = latinIndices[k]
+                            val cIdx = nonLatinIndices[k]
+                            if (resolvedByIdx[lIdx] == null && resolvedByIdx[cIdx] == null) {
+                                addFallback(tocNames[cIdx].text)
+                            }
+                        }
+                    }
+                    // Unequal mixed counts: preserve unmatched entries in the script that has unmatched distinct slots
+                    else -> {
+                        val expectedArtists = maxOf(latinIndices.size, nonLatinIndices.size)
+                        val remainingSlots = (expectedArtists - resolved.size).coerceAtLeast(0)
+                        if (remainingSlots > 0) {
+                            val dominant = if (nonLatinIndices.size > latinIndices.size) nonLatinIndices else latinIndices
+                            val unmatched = dominant.filter { idx ->
+                                if (resolvedByIdx[idx] != null) return@filter false
+                                val script = tocNames[idx].latin
+                                val pairedPrev = idx > 0 && resolvedByIdx[idx - 1] != null && tocNames[idx - 1].latin != script
+                                val pairedNext = idx + 1 < tocNames.size && resolvedByIdx[idx + 1] != null && tocNames[idx + 1].latin != script
+                                !pairedPrev && !pairedNext
+                            }
+                            unmatched.take(remainingSlots).forEach { addFallback(tocNames[it].text) }
                         }
                     }
                 }
