@@ -38,6 +38,10 @@ class TitleCreatorsTest {
             TitleCreators.ParsedCreators(singles = listOf("松沢夢丹")),
             TitleCreators.parse("[全26P] [松沢夢丹] 乳辱エージェント"),
         )
+        assertEquals(
+            TitleCreators.ParsedCreators(singles = listOf("松沢夢丹")),
+            TitleCreators.parse("[纯爱] [NTR] [松沢夢丹] 作品名"),
+        )
         assertTrue(TitleCreators.parse("[中国翻訳] [全彩] 作品名 [DL版]").isEmpty)
         assertTrue(TitleCreators.parse("没有括号的标题 [中国翻訳]").isEmpty)
     }

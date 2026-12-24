@@ -231,5 +231,119 @@ class AnthologyChaptersTest {
                 getTranslation = { _, _ -> null },
             ),
         )
+
+        // 6. Preserves unresolved co-authors when a multi-author TOC entry only partially matches
+        val coAuthorEntry = TocEntry(
+            label = "100",
+            first = 100,
+            last = 120,
+            names = listOf(TocName("松沢夢丹", 0, 4), TocName("新合作作者", 7, 12)),
+            title = "合作作品",
+            lineStart = 0,
+            lineEnd = 30,
+        )
+        assertEquals(
+            listOf(
+                TagNamespace.Artist to "matsuzawa muni",
+                TagNamespace.Artist to "新合作作者",
+            ),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = coAuthorEntry,
+                parentTagGroups = emptyList(),
+                titles = listOf("[松沢夢丹] 合作作品"),
+                findTag = { ns, name ->
+                    if (ns == TagNamespace.Artist && name == "松沢夢丹") "matsuzawa muni" else null
+                },
+                getTranslation = { _, _ -> null },
+            ),
+        )
+
+        // 7. Preserves unresolved second artist in a two-artist romanized/CJK TOC entry without duplicating the matched pair
+        val pairedCoAuthorEntry = TocEntry(
+            label = "121",
+            first = 121,
+            last = 140,
+            names = listOf(
+                TocName("Matsuzawa Muni", 0, 14),
+                TocName("松沢夢丹", 17, 21),
+                TocName("New Coauthor", 24, 36),
+                TocName("新合作作者", 39, 44),
+            ),
+            title = "合作作品2",
+            lineStart = 0,
+            lineEnd = 55,
+        )
+        assertEquals(
+            listOf(
+                TagNamespace.Artist to "matsuzawa muni",
+                TagNamespace.Artist to "新合作作者",
+            ),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = pairedCoAuthorEntry,
+                parentTagGroups = parentTags,
+                titles = listOf("[松沢夢丹] 合作作品2"),
+                findTag = { _, _ -> null },
+                getTranslation = { _, _ -> null },
+            ),
+        )
+
+        // 8. Handles grouped romanized-then-CJK co-authors ("A / B / A-JP / B-JP") without duplicating A as A-JP
+        val groupedCoAuthorEntry = TocEntry(
+            label = "141",
+            first = 141,
+            last = 160,
+            names = listOf(
+                TocName("Matsuzawa Muni", 0, 14),
+                TocName("New Coauthor", 17, 29),
+                TocName("松沢夢丹", 32, 36),
+                TocName("新合作作者", 39, 44),
+            ),
+            title = "合作作品3",
+            lineStart = 0,
+            lineEnd = 55,
+        )
+        assertEquals(
+            listOf(
+                TagNamespace.Artist to "matsuzawa muni",
+                TagNamespace.Artist to "新合作作者",
+            ),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = groupedCoAuthorEntry,
+                parentTagGroups = parentTags,
+                titles = listOf("[松沢夢丹] 合作作品3"),
+                findTag = { _, _ -> null },
+                getTranslation = { _, _ -> null },
+            ),
+        )
+
+        // 9. Preserves unmatched co-author in unequal mixed-script list ("A / B / A-JP")
+        val unequalMixedEntry = TocEntry(
+            label = "161",
+            first = 161,
+            last = 180,
+            names = listOf(
+                TocName("Matsuzawa Muni", 0, 14),
+                TocName("New Coauthor", 17, 29),
+                TocName("松沢夢丹", 32, 36),
+            ),
+            title = "合作作品4",
+            lineStart = 0,
+            lineEnd = 45,
+        )
+        assertEquals(
+            listOf(
+                TagNamespace.Artist to "matsuzawa muni",
+                TagNamespace.Artist to "new coauthor",
+            ),
+            AnthologyChapters.resolveChapterCreatorTags(
+                entry = unequalMixedEntry,
+                parentTagGroups = parentTags,
+                titles = listOf("[松沢夢丹] 合作作品4"),
+                findTag = { ns, name ->
+                    if (ns == TagNamespace.Artist && (name == "松沢夢丹" || name == "Matsuzawa Muni")) "matsuzawa muni" else null
+                },
+                getTranslation = { _, _ -> null },
+            ),
+        )
     }
 }

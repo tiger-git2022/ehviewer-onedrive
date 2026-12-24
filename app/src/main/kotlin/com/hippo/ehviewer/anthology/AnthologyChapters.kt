@@ -260,11 +260,64 @@ object AnthologyChapters {
         // 1. Try resolving TOC artist names against parent anthology tags and EhTagDatabase
         val tocNames = entry?.names.orEmpty().filter { it.text.isNotBlank() }
         if (tocNames.isNotEmpty()) {
+            val resolvedByIdx = tocNames.map { resolveName(it.text) }
             val resolved = LinkedHashSet<Pair<TagNamespace, String>>()
-            tocNames.forEach { name ->
-                resolveName(name.text)?.let { resolved += it }
+            resolvedByIdx.forEach { it?.let { pair -> resolved += pair } }
+            if (resolved.isNotEmpty()) {
+                val latinIndices = tocNames.indices.filter { tocNames[it].latin }
+                val nonLatinIndices = tocNames.indices.filter { !tocNames[it].latin }
+                val seenKeys = resolved.map { TitleCreators.compactKey(it.second) }.toHashSet()
+
+                fun addFallback(raw: String) {
+                    val value = canonicalFallback(raw)
+                    if (value.isNotEmpty() && seenKeys.add(TitleCreators.compactKey(value))) {
+                        resolved += TagNamespace.Artist to value
+                    }
+                }
+
+                when {
+                    // All one script: each entry is a distinct creator
+                    latinIndices.isEmpty() || nonLatinIndices.isEmpty() -> {
+                        tocNames.indices.forEach { idx ->
+                            if (resolvedByIdx[idx] == null) addFallback(tocNames[idx].text)
+                        }
+                    }
+                    // Equal latin & non-latin counts: k-th latin pairs with k-th non-latin in both
+                    // interleaved ("A / A-JP / B / B-JP") and grouped ("A / B / A-JP / B-JP") layouts
+                    latinIndices.size == nonLatinIndices.size -> {
+                        for (k in latinIndices.indices) {
+                            val lIdx = latinIndices[k]
+                            val cIdx = nonLatinIndices[k]
+                            if (resolvedByIdx[lIdx] == null && resolvedByIdx[cIdx] == null) {
+                                addFallback(tocNames[cIdx].text)
+                            }
+                        }
+                    }
+                    // Unequal mixed counts: each opposite-script match not already matched in the dominant script
+                    // can account for at most one adjacent unmatched entry; keep the remaining unmatched co-authors
+                    else -> {
+                        val expectedArtists = maxOf(latinIndices.size, nonLatinIndices.size)
+                        val remainingSlots = (expectedArtists - resolved.size).coerceAtLeast(0)
+                        if (remainingSlots > 0) {
+                            val dominant = if (nonLatinIndices.size > latinIndices.size) nonLatinIndices else latinIndices
+                            val other = if (dominant === nonLatinIndices) latinIndices else nonLatinIndices
+                            val dominantResolved = dominant.mapNotNull { resolvedByIdx[it] }.toSet()
+                            val absorbed = HashSet<Int>()
+                            for (oIdx in other) {
+                                val tag = resolvedByIdx[oIdx] ?: continue
+                                if (tag in dominantResolved) continue
+                                val candidate = listOf(oIdx - 1, oIdx + 1)
+                                    .firstOrNull { it in dominant && resolvedByIdx[it] == null && it !in absorbed }
+                                if (candidate != null) absorbed += candidate
+                            }
+                            dominant.filter { resolvedByIdx[it] == null && it !in absorbed }
+                                .take(remainingSlots)
+                                .forEach { addFallback(tocNames[it].text) }
+                        }
+                    }
+                }
+                return resolved.toList()
             }
-            if (resolved.isNotEmpty()) return resolved.toList()
         }
 
         // 2. Try resolving creators parsed from titles (e.g. "[Author] Work", "[Circle (Author)] Work")
