@@ -105,18 +105,18 @@ object TitleCreators {
             val match = LEADING_GROUP.find(rest) ?: return ParsedCreators()
             val inside = match.groupValues[1].trim()
             rest = rest.substring(match.range.last + 1)
-            if (isNonCreatorBracket(inside)) return@repeat
             val parts = BRACKET_PARTS.find(inside)
             if (parts != null) {
                 val outer = parts.groupValues[1].trim()
                 val inner = parts.groupValues[2].trim()
                 if (outer.isNotEmpty() && inner.isNotEmpty()) {
+                    if (isNonCreatorBracket(outer)) return@repeat
                     if (isNonCreatorBracket(inner)) {
                         val singles = splitNames(outer)
                         if (singles.isNotEmpty()) return ParsedCreators(singles = singles)
                     } else {
                         val artists = splitNames(inner)
-                        val groups = if (isNonCreatorBracket(outer)) emptyList() else listOf(outer)
+                        val groups = listOf(outer)
                         if (artists.isNotEmpty() || groups.isNotEmpty()) {
                             return ParsedCreators(groups = groups, artists = artists)
                         }
@@ -124,6 +124,7 @@ object TitleCreators {
                     return@repeat
                 }
             }
+            if (isNonCreatorBracket(inside)) return@repeat
             val singles = splitNames(inside)
             if (singles.isNotEmpty()) return ParsedCreators(singles = singles)
         }
