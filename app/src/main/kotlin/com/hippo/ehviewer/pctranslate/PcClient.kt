@@ -13,6 +13,7 @@ import java.net.SocketTimeoutException
 import java.net.URLEncoder
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.io.asInputStream
@@ -220,27 +221,47 @@ object PcClient {
         json.decodeFromString<Items>(it.body.string()).items
     }
 
-    /** Downloads the packed archive of [gid] to [target]; returns its size. */
-    suspend fun download(server: PcServer, gid: Long, target: Path, onProgress: (Long, Long) -> Unit): Long = call(Request.Builder().url(url(server, "/api/items/$gid/result")).auth(server).build()) { response ->
-        val total = response.body.contentLength()
-        var done = 0L
-        target.write {
-            asOutputStream().let { output ->
-                response.body.byteStream().use { input ->
-                    val buffer = ByteArray(256 * 1024)
-                    while (true) {
-                        val n = input.read(buffer)
-                        if (n < 0) break
-                        output.write(buffer, 0, n)
-                        done += n
-                        onProgress(done, total)
+    /** Downloads the packed archive of [gid] to [target]; retries once on a broken stream. Returns its size. */
+    suspend fun download(server: PcServer, gid: Long, target: Path, onProgress: (Long, Long) -> Unit): Long {
+        var lastError: IOException? = null
+        for (attempt in 0..1) {
+            try {
+                val req = Request.Builder()
+                    .url(url(server, "/api/items/$gid/result"))
+                    .auth(server)
+                    .header("Connection", "close")
+                    .build()
+                return call(req) { response ->
+                    val total = response.body.contentLength()
+                    var done = 0L
+                    target.write {
+                        asOutputStream().let { output ->
+                            response.body.byteStream().use { input ->
+                                val buffer = ByteArray(256 * 1024)
+                                while (true) {
+                                    val n = input.read(buffer)
+                                    if (n < 0) break
+                                    output.write(buffer, 0, n)
+                                    done += n
+                                    onProgress(done, total)
+                                }
+                            }
+                            output.flush()
+                        }
                     }
+                    if (total >= 0 && done != total) throw IOException("Download cut off at $done of $total bytes")
+                    done
                 }
-                output.flush()
+            } catch (e: PcHttpException) {
+                throw e
+            } catch (e: IOException) {
+                lastError = e
+                if (attempt == 0) {
+                    delay(1000)
+                }
             }
         }
-        if (total >= 0 && done != total) throw IOException("Download cut off at $done of $total bytes")
-        done
+        throw lastError!!
     }
 
     suspend fun taken(server: PcServer, gid: Long) {
