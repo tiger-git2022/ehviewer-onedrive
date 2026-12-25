@@ -2,12 +2,14 @@ package com.hippo.ehviewer.restore
 
 import android.os.ParcelFileDescriptor
 import androidx.collection.SieveCache
+import com.ehviewer.core.database.model.DownloadInfo
 import com.ehviewer.core.files.openFileDescriptor
 import com.ehviewer.core.model.GalleryPreview
 import com.ehviewer.core.model.V1GalleryPreview
 import com.ehviewer.core.util.logcat
 import com.hippo.ehviewer.chapters.PandaPages
 import com.hippo.ehviewer.download.DownloadManager
+import com.hippo.ehviewer.download.PartialDownloads
 import com.hippo.ehviewer.download.archiveFile
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -135,7 +137,7 @@ object PandaChaikaPreviews {
     suspend fun loadPreviews(gid: Long, allowLarge: Boolean = false): PreviewState = withContext(Dispatchers.IO) {
         val lock = loadLocks.getOrPut(gid) { Mutex() }
         lock.withLock {
-            val localArchive = DownloadManager.getDownloadInfo(gid)?.archiveFile
+            val localArchive = fullLocalArchive(gid)
             if (localArchive != null) {
                 val cachedLocal = synchronized(indexCache) { indexCache[gid] as? IndexSource.Local }
                     ?.takeIf { it.path == localArchive }
@@ -178,7 +180,7 @@ object PandaChaikaPreviews {
 
     /** Reads the raw image bytes for page [index] of [gid], preferring local archive. */
     suspend fun readPageBytes(gid: Long, index: Int): ByteArray? = withContext(Dispatchers.IO) {
-        val localArchive = DownloadManager.getDownloadInfo(gid)?.archiveFile
+        val localArchive = fullLocalArchive(gid)
         if (localArchive != null) {
             val localEntries = synchronized(indexCache) { (indexCache[gid] as? IndexSource.Local)?.takeIf { it.path == localArchive }?.pages }
                 ?: readLocalIndex(localArchive)?.pages?.also { pages ->
@@ -209,6 +211,19 @@ object PandaChaikaPreviews {
             }
         }
     }
+
+    /**
+     * Local archive when it holds the full gallery (1-to-1 page indices). Partial downloads hold only a subset of
+     * pages, so previews keep using the remote index to show all pages and avoid mismatching cached page indices.
+     */
+    private fun fullLocalArchive(gid: Long): Path? {
+        val info = DownloadManager.getDownloadInfo(gid) ?: return null
+        if (isPartialDownload(info)) return null
+        return info.archiveFile
+    }
+
+    private fun isPartialDownload(info: DownloadInfo): Boolean =
+        if (info.pages > 0) PartialDownloads.count(info.gid, info.pages) != null else PartialDownloads.text(info.gid) != null
 
     private fun readLocalIndex(archive: Path): PandaPages.ZipIndex? = runCatching {
         ParcelFileDescriptor.AutoCloseInputStream(archive.openFileDescriptor("r")).use {

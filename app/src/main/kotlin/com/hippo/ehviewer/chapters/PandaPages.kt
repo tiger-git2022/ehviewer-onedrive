@@ -2,12 +2,15 @@ package com.hippo.ehviewer.chapters
 
 import com.hippo.ehviewer.EhApplication.Companion.ktorClient
 import com.hippo.ehviewer.client.executeSafely
+import com.hippo.ehviewer.spider.timeoutBySpeed
 import com.hippo.ehviewer.util.ensureSuccess
 import io.ktor.client.request.header
 import io.ktor.client.request.prepareGet
 import io.ktor.client.statement.readRawBytes
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.contentLength
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.channels.FileChannel
@@ -25,10 +28,14 @@ object PandaPages {
     /** Fork: parsed ZIP archive index: total archive [size] in bytes and ordered image [pages]. */
     data class ZipIndex(val size: Long, val pages: List<Entry>)
 
+    /** Fork: thrown when a remote server ignores HTTP Range requests for a partial page download. */
+    class RangeNotSupportedException(message: String) : IOException(message)
+
     private const val TAIL = 65_536L
+    private const val MAX_UNRANGED_BYTES = 4L * 1024 * 1024
     private const val LOCAL_HEADER = 30
     private const val MAX_LOCAL_EXTRA = 1024
-    private val IMAGE = Regex("""\.(jpe?g|png|webp|gif|avif)$""", RegexOption.IGNORE_CASE)
+    private val IMAGE = Regex("""\.(jpe?g|png|webp|gif|bmp|heic|heif|avif)$""", RegexOption.IGNORE_CASE)
     private val DIGITS = Regex("""\d+""")
 
     /**
@@ -68,9 +75,15 @@ object PandaPages {
         return entries
     }
 
+    /** Whether [name] is a playable image entry inside a gallery archive. */
+    fun isImageName(name: String): Boolean = !name.endsWith('/') && IMAGE.containsMatchIn(name) && !name.startsWith("__MACOSX")
+
+    /** Natural sort key matching page order (numeric runs compared by value). */
+    fun sortKey(name: String): String = name.lowercase().replace(DIGITS) { it.value.trimStart('0').padStart(12, '0') }
+
     /** The images of [entries] in the order of the pages: by name, the numbers in it by their value. */
-    fun pages(entries: List<Entry>): List<Entry> = entries.filter { IMAGE.containsMatchIn(it.name) && !it.name.startsWith("__MACOSX") }
-        .sortedBy { entry -> entry.name.lowercase().replace(DIGITS) { it.value.trimStart('0').padStart(12, '0') } }
+    fun pages(entries: List<Entry>): List<Entry> = entries.filter { isImageName(it.name) }
+        .sortedBy { sortKey(it.name) }
 
     /** [count] pages of [total] (from 0), spread from the start to the end, the very first and last left out. */
     fun spread(total: Int, count: Int): List<Int> {
@@ -83,11 +96,37 @@ object PandaPages {
         header(HttpHeaders.Range, "bytes=$spec")
     }.executeSafely {
         it.status.ensureSuccess()
+        // Guard against servers ignoring Range and sending a huge 200 OK body into memory
+        if (it.status == HttpStatusCode.OK && (it.contentLength() ?: Long.MAX_VALUE) > MAX_UNRANGED_BYTES) {
+            return@executeSafely ByteArray(0) to null
+        }
         val bytes = it.readRawBytes()
         val total = it.headers[HttpHeaders.ContentRange]?.substringAfterLast('/')?.toLongOrNull()
             ?: if (it.status == HttpStatusCode.OK) bytes.size.toLong() else null
         bytes to total
     }
+
+    /** Fork: Range GET with speed/connect timeouts; rejects non-206 responses before buffering the body. */
+    private suspend fun rangeWithSpeed(
+        url: String,
+        spec: String,
+        onProgress: suspend (total: Long, done: Long, read: Int) -> Unit,
+    ): ByteArray = timeoutBySpeed(
+        url,
+        { builder ->
+            ktorClient.prepareGet(url) {
+                builder()
+                header(HttpHeaders.Range, "bytes=$spec")
+            }
+        },
+        onProgress,
+        { response ->
+            if (response.status != HttpStatusCode.PartialContent) {
+                throw RangeNotSupportedException("Server did not honor Range bytes=$spec (HTTP ${response.status.value})")
+            }
+            response.readRawBytes()
+        },
+    )
 
     /**
      * Fork: reads only the central directory of the remote ZIP at [url] (via a 64 KiB suffix Range request) and
@@ -139,22 +178,43 @@ object PandaPages {
     }
 
     /** The bytes of the file [entry] of the zip at [url], uncompressed. */
-    suspend fun read(url: String, entry: Entry, fileSize: Long? = null): ByteArray? {
+    suspend fun read(url: String, entry: Entry, fileSize: Long? = null): ByteArray? =
+        readEntry(entry, fileSize) { spec -> range(url, spec).first }
+
+    /**
+     * Fork: reads and decompresses [entry] of the zip at [url] via HTTP Range with speed/connect timeouts
+     * ([timeoutBySpeed]) and transfer progress [onProgress]. Throws [RangeNotSupportedException] if the server
+     * ignores HTTP Range.
+     */
+    suspend fun readWithProgress(
+        url: String,
+        entry: Entry,
+        fileSize: Long? = null,
+        onProgress: suspend (total: Long, done: Long, read: Int) -> Unit,
+    ): ByteArray? = readEntry(entry, fileSize) { spec -> rangeWithSpeed(url, spec, onProgress) }
+
+    private suspend inline fun readEntry(
+        entry: Entry,
+        fileSize: Long?,
+        fetchRange: suspend (spec: String) -> ByteArray,
+    ): ByteArray? {
         val rawEnd = entry.offset + LOCAL_HEADER + entry.name.toByteArray().size + MAX_LOCAL_EXTRA + entry.compressedSize - 1
         val end = if (fileSize != null && fileSize > 0) rawEnd.coerceAtMost(fileSize - 1) else rawEnd
         if (end < entry.offset) return null
-        val (bytes, _) = range(url, "${entry.offset}-$end")
+        val bytes = fetchRange("${entry.offset}-$end")
         val header = parseLocalHeader(bytes) ?: return null
-        val stop = header.dataStart + entry.compressedSize.toInt()
+        val compressedSize = entry.compressedSize.toInt()
+        if (compressedSize < 0) return null
+        val stop = header.dataStart + compressedSize
         val payload = if (stop <= bytes.size) {
             bytes.copyOfRange(header.dataStart, stop)
         } else {
             // Local extra field exceeded MAX_LOCAL_EXTRA: fetch the exact compressed payload range once
             val payloadStart = entry.offset + header.dataStart
             val payloadEnd = payloadStart + entry.compressedSize - 1
-            val exact = range(url, "$payloadStart-$payloadEnd").first
-            if (exact.size < entry.compressedSize.toInt()) return null
-            exact.copyOfRange(0, entry.compressedSize.toInt())
+            val exact = fetchRange("$payloadStart-$payloadEnd")
+            if (exact.size < compressedSize) return null
+            exact.copyOfRange(0, compressedSize)
         }
         return decompress(entry.method, payload)
     }

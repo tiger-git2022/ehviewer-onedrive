@@ -20,6 +20,7 @@ import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.download.PageRange
 import com.hippo.ehviewer.download.PartialDownloads
 import com.hippo.ehviewer.download.archiveFile
+import com.hippo.ehviewer.restore.PandaChaikaPreviews
 import com.hippo.ehviewer.ui.theme.DarkInk
 import com.hippo.ehviewer.ui.tools.DialogState
 import com.hippo.ehviewer.ui.tools.EhModalBottomSheet
@@ -65,6 +66,7 @@ suspend fun startPartialDownload(
             if (state == DownloadInfo.STATE_WAIT || state == DownloadInfo.STATE_DOWNLOAD) DownloadManager.stopDownload(gid)
             if (archive != null) {
                 archive.delete()
+                PandaChaikaPreviews.invalidate(gid)
                 ArchivePages.refresh(existing)
             }
         }

@@ -53,6 +53,7 @@ import com.hippo.ehviewer.client.exception.FatalException
 import com.hippo.ehviewer.client.exception.GalleryUnavailableException
 import com.hippo.ehviewer.restore.PandaChaikaApi
 import com.hippo.ehviewer.restore.PandaChaikaDownload
+import com.hippo.ehviewer.restore.PandaChaikaPreviews
 import com.hippo.ehviewer.restore.RestoredGalleries
 import com.hippo.ehviewer.spider.COMIC_INFO_FILE
 import com.hippo.ehviewer.spider.SpeedTracker
@@ -212,18 +213,19 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
     }
 
     /**
-     * Fork: downloads the archive of [info], a gallery restored from PandaChika, as "<gid>.zip". Its pages show as
-     * done in the part of the archive received; the speed and the time left as for the pages of a spider. E-Hentai is
-     * asked first: one found by a search may still be there, hidden from the search by the filters of the account.
+     * Fork: downloads [info], a gallery restored from PandaChika, as "<gid>.zip". Respects [PartialDownloads] by
+     * fetching only the picked pages via HTTP Range when partial pages were selected, otherwise streams the full
+     * archive. E-Hentai is asked first: one found by a search may still be there, hidden from the search by the
+     * filters of the account.
      */
     private suspend fun startPandaChaikaDownload(info: DownloadInfo, checkEhFirst: Boolean = true) {
         mCurrentTaskLastError = null
-        val pages = info.pages.coerceAtLeast(1)
+        val initialTotal = PartialDownloads.count(info.gid, info.pages) ?: info.pages.coerceAtLeast(1)
         with(info) {
             state = DownloadInfo.STATE_DOWNLOAD
             speed = -1
             remaining = -1
-            total = pages
+            total = initialTotal
             finished = 0
             downloaded = 0
             legacy = -1
@@ -251,20 +253,55 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
                 }
                 return@launch
             }
+            var total = initialTotal
+            var partial = PartialDownloads.count(info.gid, info.pages) != null
             val failed = try {
-                PandaChaikaDownload.download(info) { size, done, read ->
-                    if (size == Long.MAX_VALUE || size <= 0) return@download
-                    // As if the pages were of the same size: the one received in part is the one downloading
-                    val perPage = (size / pages).coerceAtLeast(1)
-                    val donePages = (done / perPage).toInt().coerceAtMost(pages)
-                    mSpeedReminder.onDownload(0, perPage, done - donePages * perPage, read)
-                    if (donePages != info.finished && mCurrentTask === info) {
-                        info.finished = donePages
-                        info.downloaded = donePages
-                        mDownloadListener?.onDownload(info)
-                        mutableNotifyFlow.emit(info)
-                    }
-                }
+                val result = PandaChaikaDownload.download(
+                    info = info,
+                    onPages = { galleryPages, downloadPages, isPartial ->
+                        total = downloadPages.coerceAtLeast(1)
+                        partial = isPartial
+                        if (mCurrentTask === info) {
+                            info.total = total
+                            if (info.pages <= 0 && galleryPages > 0) {
+                                info.pages = galleryPages
+                                EhDB.putDownloadInfo(info)
+                            }
+                            mutableNotifyFlow.emit(info)
+                        }
+                    },
+                    onPage = { index, done ->
+                        if (index >= 0) mSpeedReminder.onDone(index)
+                        if (mCurrentTask === info) {
+                            info.finished = done
+                            info.downloaded = done
+                            mDownloadListener?.onDownload(info)
+                            mutableNotifyFlow.emit(info)
+                        }
+                    },
+                    onPageProgress = { index, size, done, read ->
+                        if (size != Long.MAX_VALUE && size > 0) {
+                            mSpeedReminder.onDownload(index, size, done, read)
+                        }
+                    },
+                    onArchiveProgress = { size, done, read ->
+                        if (size != Long.MAX_VALUE && size > 0) {
+                            // As if the pages were of the same size: the one received in part is the one downloading
+                            val pages = total.coerceAtLeast(1)
+                            val perPage = (size / pages).coerceAtLeast(1)
+                            val donePages = (done / perPage).toInt().coerceAtMost(pages)
+                            mSpeedReminder.onDownload(0, perPage, done - donePages * perPage, read)
+                            if (donePages != info.finished && mCurrentTask === info) {
+                                info.finished = donePages
+                                info.downloaded = donePages
+                                mDownloadListener?.onDownload(info)
+                                mutableNotifyFlow.emit(info)
+                            }
+                        }
+                    },
+                )
+                total = result.downloadedPages.coerceAtLeast(1)
+                partial = result.partial
                 false
             } catch (e: CancellationException) {
                 throw e
@@ -275,7 +312,16 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
             }
             if (mCurrentTask === info) {
                 mCurrentPanda = null
-                onFinish(if (failed) 0 else pages, if (failed) 0 else pages, pages, failed)
+                if (!failed) {
+                    PandaChaikaPreviews.invalidate(info.gid)
+                    ArchivePages.refresh(info)
+                }
+                onFinish(
+                    if (failed) (if (partial) info.finished else 0) else total,
+                    if (failed) (if (partial) info.downloaded else 0) else total,
+                    total,
+                    failed,
+                )
             }
         }
     }
@@ -875,7 +921,7 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
                     mCurrentPanda = null
                     mCurrentTaskLastError = error.message?.takeIf { it.isNotBlank() }
                         ?: appCtx.getString(R.string.pandachaika_no_backup)
-                    val total = info.pages.coerceAtLeast(1)
+                    val total = PartialDownloads.count(info.gid, info.pages) ?: info.pages.coerceAtLeast(1)
                     onFinish(0, 0, total, failed = true)
                 }
             }
