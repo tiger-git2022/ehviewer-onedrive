@@ -989,6 +989,8 @@
     <string name="pc_translate_taking">正在取回：%s</string>
     <string name="pc_translate_progress">%1$s / %2$s · %3$d%%</string>
     <string name="pc_translate_cancel">撤销</string>
+    <string name="pc_translate_check_updates">检查电脑更新</string>
+    <string name="pc_translate_checking">正在向电脑检查已打包的译本…</string>
     <string name="pc_translate_empty">还没有发过。在下载列表里多选，再点「文A」按钮，就能发到电脑翻译</string>
     <string name="pc_translate_find_again">重新找电脑</string>
     <string name="pc_translate_folder_count">%d 本</string>

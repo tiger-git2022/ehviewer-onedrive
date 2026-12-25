@@ -17,7 +17,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.io.asInputStream
 import kotlinx.io.asOutputStream
-import okio.Path
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okhttp3.MediaType.Companion.toMediaType
@@ -27,6 +26,7 @@ import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 import okio.BufferedSink
+import okio.Path
 
 /** The PC answered, but refused: [code] is its HTTP status, [message] its reason (in Chinese, from EH 上传助手). */
 open class PcHttpException(val code: Int, message: String) : IOException(message)
@@ -47,6 +47,8 @@ data class PcFolders(val folders: List<PcFolder> = emptyList(), val suggest: Str
 @Serializable
 data class PcRemoteItem(
     val gid: Long,
+    val title: String? = null,
+    val folder: String? = null,
     val state: String? = null,
     val message: String? = null,
     val pages: Int? = null,
@@ -213,29 +215,33 @@ object PcClient {
         }
     }
 
+    /** Items packed on the PC waiting to be taken back (including revised translations). */
+    suspend fun ready(server: PcServer): List<PcRemoteItem> = call(Request.Builder().url(url(server, "/api/ready")).auth(server).build()) {
+        json.decodeFromString<Items>(it.body.string()).items
+    }
+
     /** Downloads the packed archive of [gid] to [target]; returns its size. */
-    suspend fun download(server: PcServer, gid: Long, target: Path, onProgress: (Long, Long) -> Unit): Long =
-        call(Request.Builder().url(url(server, "/api/items/$gid/result")).auth(server).build()) { response ->
-            val total = response.body.contentLength()
-            var done = 0L
-            target.write {
-                asOutputStream().let { output ->
-                    response.body.byteStream().use { input ->
-                        val buffer = ByteArray(256 * 1024)
-                        while (true) {
-                            val n = input.read(buffer)
-                            if (n < 0) break
-                            output.write(buffer, 0, n)
-                            done += n
-                            onProgress(done, total)
-                        }
+    suspend fun download(server: PcServer, gid: Long, target: Path, onProgress: (Long, Long) -> Unit): Long = call(Request.Builder().url(url(server, "/api/items/$gid/result")).auth(server).build()) { response ->
+        val total = response.body.contentLength()
+        var done = 0L
+        target.write {
+            asOutputStream().let { output ->
+                response.body.byteStream().use { input ->
+                    val buffer = ByteArray(256 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        output.write(buffer, 0, n)
+                        done += n
+                        onProgress(done, total)
                     }
-                    output.flush()
                 }
+                output.flush()
             }
-            if (total >= 0 && done != total) throw IOException("Download cut off at $done of $total bytes")
-            done
         }
+        if (total >= 0 && done != total) throw IOException("Download cut off at $done of $total bytes")
+        done
+    }
 
     suspend fun taken(server: PcServer, gid: Long) {
         call(Request.Builder().url(url(server, "/api/items/$gid/taken")).auth(server).post(ByteArray(0).toRequestBody()).build()) { }

@@ -82,8 +82,8 @@ fun AnimatedVisibilityScope.PcTranslateScreen(navigator: DestinationsNavigator) 
     var server by remember { mutableStateOf(PcTranslate.server) }
     var keepOriginal by remember { mutableStateOf(PcTranslate.keepOriginal) }
     var barBottom by remember { mutableFloatStateOf(0f) }
-    // Asks the PC each time the page opens: translations done meanwhile are taken back now
-    LaunchedEffect(Unit) { PcTranslateWork.start(appCtx) }
+    // Asks the PC each time the page opens: translations done or repacked meanwhile are taken back now
+    LaunchedEffect(Unit) { PcTranslateWork.start(appCtx, force = true) }
     val sections = remember(items) {
         listOf(
             R.string.pc_translate_section_queued to PcState.QUEUED,
@@ -100,15 +100,24 @@ fun AnimatedVisibilityScope.PcTranslateScreen(navigator: DestinationsNavigator) 
                 navigationIcon = { NavigationIcon() },
                 actions = {
                     // Fork: the menu in liquid glass, as the downloads menu that opens this page
+                    val checkUpdatesText = stringResource(id = R.string.pc_translate_check_updates)
                     val findAgainText = stringResource(id = R.string.pc_translate_find_again)
                     val deleteAllText = stringResource(id = R.string.pc_translate_delete_all_originals)
                     val unpairText = stringResource(id = R.string.pc_translate_unpair)
                     val menu = buildList {
+                        if (server != null) {
+                            add(
+                                BarAction(checkUpdatesText) {
+                                    PcTranslateWork.start(appCtx, force = true)
+                                    launch { snackbar(string(R.string.pc_translate_checking)) }
+                                },
+                            )
+                        }
                         add(
                             BarAction(findAgainText) {
                                 launch {
                                     connectPc(force = true)?.let { server = it }
-                                    PcTranslateWork.start(appCtx)
+                                    PcTranslateWork.start(appCtx, force = true)
                                 }
                             },
                         )
@@ -165,7 +174,8 @@ fun AnimatedVisibilityScope.PcTranslateScreen(navigator: DestinationsNavigator) 
                     modifier = Modifier.clickable {
                         launch {
                             connectPc(force = pc == null)?.let { server = it }
-                            PcTranslateWork.start(appCtx)
+                            PcTranslateWork.start(appCtx, force = true)
+                            if (pc != null) snackbar(string(R.string.pc_translate_checking))
                         }
                     },
                 )

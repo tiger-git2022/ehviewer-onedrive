@@ -1007,6 +1007,8 @@
     <string name="pc_translate_taking">Taking back %s</string>
     <string name="pc_translate_progress">%1$s / %2$s · %3$d%%</string>
     <string name="pc_translate_cancel">Cancel</string>
+    <string name="pc_translate_check_updates">Check PC for updates</string>
+    <string name="pc_translate_checking">Checking PC for packed translations…</string>
     <string name="pc_translate_empty">Nothing sent yet. In the downloads, select some and tap the translate button to send them to the PC</string>
     <string name="pc_translate_find_again">Find the PC again</string>
     <string name="pc_translate_folder_count">%d books</string>

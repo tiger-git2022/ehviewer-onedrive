@@ -4,6 +4,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.os.SystemClock
 import androidx.core.app.NotificationChannelCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -32,6 +33,9 @@ private const val RESULT_NOTIFICATION_ID = 0x0D62
 
 // Rounds in one run at most, while more is queued during them
 private const val MAX_ROUNDS = 20
+
+// Minimum interval between passive foreground checks when nothing is queued/on-PC locally
+private const val PASSIVE_CHECK_INTERVAL_MS = 30_000L
 
 /**
  * Fork: sends the downloads queued by [PcTranslate] to the PC, asks it about those it has and takes back the packed
@@ -62,12 +66,12 @@ class PcTranslateWork(context: Context, params: WorkerParameters) : CoroutineWor
                 if (inForeground && PcTranslate.transfer.value != shown) foreground()
             }
         }
-        val doneBefore = PcTranslate.items.value.values.count { it.state == PcState.DONE }
+        var taken = 0
         var reached = false
         var rounds = 0
         while (rounds++ < MAX_ROUNDS) {
             val roundStart = System.currentTimeMillis()
-            reached = try {
+            val result = try {
                 PcTranslate.runOnce { title ->
                     status = title
                     foreground()
@@ -79,8 +83,10 @@ class PcTranslateWork(context: Context, params: WorkerParameters) : CoroutineWor
                 break
             } catch (e: Exception) {
                 logcat(WORK_NAME, e)
-                false
+                PcRunResult(reached = false, taken = 0)
             }
+            reached = result.reached
+            taken += result.taken
             status = null
             if (inForeground) foreground()
             // Sent while the round asked the PC: another round at once, not a minute later
@@ -88,7 +94,6 @@ class PcTranslateWork(context: Context, params: WorkerParameters) : CoroutineWor
             if (!reached || !queuedMeanwhile) break
         }
         progress.cancel()
-        val taken = PcTranslate.items.value.values.count { it.state == PcState.DONE } - doneBefore
         if (taken > 0) notifyResult(applicationContext, applicationContext.getString(R.string.pc_translate_taken_back, taken))
         Result.success()
     }
@@ -96,9 +101,21 @@ class PcTranslateWork(context: Context, params: WorkerParameters) : CoroutineWor
     override suspend fun getForegroundInfo(): ForegroundInfo = foregroundInfo(applicationContext, null, null)
 
     companion object {
-        /** Starts the work; a running one sends what was just queued too, in another round. */
-        fun start(context: Context) {
-            if (PcTranslate.server == null || !PcTranslate.hasWork()) return
+        @Volatile
+        private var lastPassiveCheckAt = 0L
+
+        /**
+         * Starts the work; a running one sends what was just queued too, in another round.
+         * When paired, also checks `/api/ready` for revised translations repacked on the PC
+         * (throttled on passive foreground checks when there is no pending local work).
+         */
+        fun start(context: Context, force: Boolean = false) {
+            if (PcTranslate.server == null) return
+            if (!force && !PcTranslate.hasWork()) {
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastPassiveCheckAt < PASSIVE_CHECK_INTERVAL_MS) return
+                lastPassiveCheckAt = now
+            }
             WorkManager.getInstance(context).enqueueUniqueWork(
                 WORK_NAME,
                 ExistingWorkPolicy.KEEP,

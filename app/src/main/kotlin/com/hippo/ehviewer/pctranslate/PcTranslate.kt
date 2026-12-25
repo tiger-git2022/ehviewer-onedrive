@@ -28,9 +28,9 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.io.asInputStream
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.io.asInputStream
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import okio.Path
@@ -45,6 +45,9 @@ data class PcTransfer(val gid: Long, val sending: Boolean, val done: Long, val t
     /** 0 to 100, -1 when the size is unknown. */
     val percent: Int get() = if (total > 0) (done * 100 / total).toInt().coerceIn(0, 100) else -1
 }
+
+/** Result of one sync round with the PC: whether the PC answered, and how many archives were taken back. */
+data class PcRunResult(val reached: Boolean, val taken: Int)
 
 /** A download sent to the PC to be translated. */
 @Serializable
@@ -224,12 +227,13 @@ object PcTranslate {
     // ---- the work ----
 
     /**
-     * One round: sends what is queued, then asks the PC about those it has and takes back the packed ones. True when
-     * the PC answered (the work waits longer before the next round when it did not).
+     * One round: sends what is queued, asks the PC about those it has, and checks `/api/ready` for any other packed
+     * translations (such as revised translations repacked on the PC) whose download is still on this device.
      */
-    suspend fun runOnce(onStatus: suspend (String?) -> Unit): Boolean {
-        var server = server ?: return false
+    suspend fun runOnce(onStatus: suspend (String?) -> Unit): PcRunResult {
+        var server = server ?: return PcRunResult(reached = false, taken = 0)
         var reached = false
+        var taken = 0
         // One at a time, the oldest first; those queued meanwhile are sent in this round too
         val tried = HashSet<Long>()
         while (true) {
@@ -258,7 +262,7 @@ object PcTranslate {
                 if (e.isNetwork()) {
                     // Kept to send: the next round tries again, and says why it waits
                     update(item.gid) { it.copy(message = "连不上电脑（$reason），稍后自动重试") }
-                    server = relocate(server) ?: return reached
+                    server = relocate(server) ?: return PcRunResult(reached, taken)
                 } else {
                     // Not the network: trying again would fail the same, so it shows and waits for 「重试」
                     update(item.gid) { it.copy(state = PcState.FAILED, message = "发送失败：$reason") }
@@ -267,47 +271,109 @@ object PcTranslate {
                 _transfer.value = null
             }
         }
+        val handledReady = HashSet<Long>()
         val onPc = items.value.values.filter { it.state == PcState.ON_PC }
-        if (onPc.isEmpty()) return true
-        val remote = try {
-            PcClient.status(server, onPc.map { it.gid })
-        } catch (e: PcAuthException) {
-            throw e
-        } catch (e: IOException) {
-            logcat(TAG, e)
-            val moved = relocate(server) ?: return reached
-            server = moved
-            runCatching { PcClient.status(server, onPc.map { it.gid }) }.getOrElse { return reached }
-        }
-        for (r in remote) {
-            val item = items.value[r.gid] ?: continue
-            when (r.state) {
-                "gone" -> update(r.gid) { it.copy(state = PcState.FAILED, message = "电脑上没有这一本了（被移出列表？）", sent = false) }
-                "ready", "taken" -> {
-                    onStatus(item.title)
-                    try {
-                        takeBack(server, item)
-                    } catch (e: PcAuthException) {
-                        throw e
-                    } catch (e: Exception) {
-                        logcat(TAG, e)
-                        update(r.gid) { it.copy(message = "取回失败，稍后再试：${e.message}") }
-                        // The PC list shows it too; on a network failure the PC may not be reachable, so best effort
-                        runCatching { PcClient.takeFailed(server, r.gid, e.message ?: e.javaClass.simpleName) }
-                    } finally {
-                        _transfer.value = null
+        if (onPc.isNotEmpty()) {
+            val remote = try {
+                PcClient.status(server, onPc.map { it.gid }).also { reached = true }
+            } catch (e: PcAuthException) {
+                throw e
+            } catch (e: IOException) {
+                logcat(TAG, e)
+                val moved = relocate(server) ?: return PcRunResult(reached, taken)
+                server = moved
+                runCatching { PcClient.status(server, onPc.map { it.gid }).also { reached = true } }
+                    .getOrElse { return PcRunResult(reached, taken) }
+            }
+            for (r in remote) {
+                val item = items.value[r.gid] ?: continue
+                when (r.state) {
+                    "gone" -> update(r.gid) { it.copy(state = PcState.FAILED, message = "电脑上没有这一本了（被移出列表？）", sent = false) }
+                    "ready", "taken" -> {
+                        handledReady += r.gid
+                        onStatus(item.title)
+                        try {
+                            if (takeBack(server, item)) taken++
+                        } catch (e: PcAuthException) {
+                            throw e
+                        } catch (e: Exception) {
+                            logcat(TAG, e)
+                            update(r.gid) { it.copy(message = "取回失败，稍后再试：${e.message}") }
+                            // The PC list shows it too; on a network failure the PC may not be reachable, so best effort
+                            runCatching { PcClient.takeFailed(server, r.gid, e.message ?: e.javaClass.simpleName) }
+                        } finally {
+                            _transfer.value = null
+                        }
                     }
-                }
-                else -> update(r.gid) {
-                    it.copy(
-                        message = r.message,
-                        pages = r.pages ?: it.pages,
-                        translated = r.translatedNow ?: r.translated ?: it.translated,
-                    )
+                    else -> update(r.gid) {
+                        it.copy(
+                            message = r.message,
+                            pages = r.pages ?: it.pages,
+                            translated = r.translatedNow ?: r.translated ?: it.translated,
+                        )
+                    }
                 }
             }
         }
-        return true
+        val readyItems = try {
+            PcClient.ready(server).also { reached = true }
+        } catch (e: PcAuthException) {
+            throw e
+        } catch (e: PcHttpException) {
+            if (e.code == 404) {
+                reached = true
+                emptyList()
+            } else {
+                logcat(TAG, e)
+                emptyList()
+            }
+        } catch (e: IOException) {
+            logcat(TAG, e)
+            if (reached) {
+                emptyList()
+            } else {
+                val moved = relocate(server) ?: return PcRunResult(reached, taken)
+                server = moved
+                runCatching { PcClient.ready(server).also { reached = true } }.getOrElse { return PcRunResult(reached, taken) }
+            }
+        }
+        for (r in readyItems) {
+            if (r.gid in handledReady) continue
+            val info = DownloadManager.getDownloadInfo(r.gid) ?: continue
+            val existing = items.value[r.gid]
+            if (existing?.state == PcState.QUEUED) continue
+            val now = System.currentTimeMillis()
+            val item = existing?.copy(
+                title = r.title?.takeIf { it.isNotEmpty() } ?: existing.title,
+                folder = r.folder?.takeIf { it.isNotEmpty() } ?: existing.folder,
+                state = PcState.ON_PC,
+                time = now,
+                message = null,
+                sent = true,
+            ) ?: PcItem(
+                gid = r.gid,
+                title = r.title?.takeIf { it.isNotEmpty() } ?: EhUtils.getSuitableTitle(info),
+                folder = r.folder.orEmpty(),
+                state = PcState.ON_PC,
+                time = now,
+                sent = true,
+            )
+            edit { d -> d.copy(items = d.items + (r.gid to item)) }
+            handledReady += r.gid
+            onStatus(item.title)
+            try {
+                if (takeBack(server, item)) taken++
+            } catch (e: PcAuthException) {
+                throw e
+            } catch (e: Exception) {
+                logcat(TAG, e)
+                update(r.gid) { it.copy(message = "取回失败，稍后再试：${e.message}") }
+                runCatching { PcClient.takeFailed(server, r.gid, e.message ?: e.javaClass.simpleName) }
+            } finally {
+                _transfer.value = null
+            }
+        }
+        return PcRunResult(reached, taken)
     }
 
     /** The PC did not answer at its address: maybe it got another one. Looks for it by its id on the network. */
@@ -338,16 +404,17 @@ object PcTranslate {
     }
 
     /** Takes the packed archive back: checked to open, then in place of the download's, the original kept. */
-    private suspend fun takeBack(server: PcServer, item: PcItem) {
+    private suspend fun takeBack(server: PcServer, item: PcItem): Boolean {
         val info = DownloadManager.getDownloadInfo(item.gid)
         if (info == null) {
             update(item.gid) { it.copy(state = PcState.FAILED, message = "下载已经删了，没有取回") }
-            return
+            return false
         }
         val dir = checkNotNull(info.downloadDir) { "No download folder" }
         val archive = info.archiveFile
         val ext = archive?.name?.substringAfterLast('.', "cbz") ?: "cbz"
         val name = archive?.name ?: "${info.gid}.cbz"
+        val orig = "${info.gid}.orig.$ext"
         val temp = dir / "${info.gid}.pc.part"
         try {
             if (temp.exists()) temp.delete()
@@ -359,7 +426,6 @@ object PcTranslate {
             if (pages == null || pages <= 0) throw IOException("取回的文件打不开，或里面没有图片")
             var backup = item.backup
             if (archive != null) {
-                val orig = "${info.gid}.orig.$ext"
                 if (keepOriginal && (backup == null || dir.find(backup) == null) && dir.find(orig) == null) {
                     archive moveTo (dir / orig)
                     backup = orig
@@ -368,14 +434,16 @@ object PcTranslate {
                 }
             }
             temp moveTo (dir / name)
+            val keptBackup = backup ?: item.backup?.takeIf { dir.find(it) != null } ?: orig.takeIf { dir.find(it) != null }
             update(item.gid) {
-                it.copy(state = PcState.DONE, message = null, pages = pages, backup = backup ?: it.backup.takeIf { b -> b != null && dir.find(b) != null })
+                it.copy(state = PcState.DONE, time = System.currentTimeMillis(), message = null, pages = pages, backup = keptBackup)
             }
         } finally {
             if (temp.exists()) temp.delete()
         }
         ArchivePages.refresh(info)
         runCatching { PcClient.taken(server, item.gid) }.onFailure { logcat(TAG, it) }
+        return true
     }
 
     /** Puts the original archive back in place of the translated one. */
