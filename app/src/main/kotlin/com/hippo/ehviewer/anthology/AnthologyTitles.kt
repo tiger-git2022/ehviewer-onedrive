@@ -1,6 +1,5 @@
 package com.hippo.ehviewer.anthology
 
-import com.hippo.ehviewer.chapters.ChapterTitles
 import java.text.Normalizer
 
 /**
@@ -9,17 +8,104 @@ import java.text.Normalizer
  * brackets, its letters and digits only; the part ("前編", "後編", "第5話") must not differ.
  */
 object AnthologyTitles {
-    private val NOT_WORD = Regex("""[^\p{L}\p{N}]+""")
     private val PART = Regex("""(前|中|後|后)\s*[編篇编]|第\s*(\d+)\s*[話话回章]|(?:part|chapter|ch\.?|vol\.?)\s*(\d+)""", RegexOption.IGNORE_CASE)
 
     /** Taken as one title by containing the other only that long, a short title only when the same. */
-    private const val MIN_CONTAINED = 4
+    internal const val MIN_CONTAINED = 4
 
-    fun key(title: String): String = NOT_WORD.replace(ChapterTitles.core(title), "")
+    /**
+     * Fork: single-pass, zero-regex equivalent of `NOT_WORD.replace(ChapterTitles.core(title), "")`.
+     * Avoids allocating millions of ICU `MatcherNative` objects via `NativeAllocationRegistry` when scanning
+     * 100k+ favorites in [AnthologyMatches].
+     */
+    fun key(title: String): String {
+        if (title.isEmpty()) return ""
+        val normalized = if (needsNfkc(title)) Normalizer.normalize(title, Normalizer.Form.NFKC) else title
+        val len = normalized.length
+        val sb = StringBuilder(len)
+        var i = 0
+        while (i < len) {
+            val ch = normalized[i]
+            val close = when (ch) {
+                '[' -> ']'
+                '【' -> '】'
+                '(' -> ')'
+                '（' -> '）'
+                '{' -> '}'
+                else -> '\u0000'
+            }
+            if (close != '\u0000') {
+                val end = normalized.indexOf(close, i + 1)
+                if (end != -1) {
+                    i = end + 1
+                    continue
+                }
+            }
+            val cp = normalized.codePointAt(i)
+            val charCount = Character.charCount(cp)
+            if (isWordCodePoint(cp)) {
+                if (charCount == 1) {
+                    // Preserve Kotlin String.lowercase() behavior for BMP characters
+                    val c = ch
+                    if (c in 'A'..'Z') {
+                        sb.append((c.code + 32).toChar())
+                    } else if (c.code < 0x80) {
+                        sb.append(c)
+                    } else {
+                        sb.append(c.lowercase())
+                    }
+                } else {
+                    sb.appendCodePoint(Character.toLowerCase(cp))
+                }
+            }
+            i += charCount
+        }
+        return sb.toString()
+    }
 
-    private fun parts(title: String) = PART.findAll(Normalizer.normalize(title, Normalizer.Form.NFKC)).map { m ->
-        m.groupValues[1].replace('后', '後').ifEmpty { m.groupValues[2].ifEmpty { m.groupValues[3] }.trimStart('0') }
-    }.toSet()
+    private fun needsNfkc(s: String): Boolean {
+        for (i in 0 until s.length) {
+            if (s[i].code >= 0x80) return !Normalizer.isNormalized(s, Normalizer.Form.NFKC)
+        }
+        return false
+    }
+
+    private fun isWordCodePoint(cp: Int): Boolean {
+        if (cp < 0x80) {
+            return cp in 'a'.code..'z'.code || cp in 'A'.code..'Z'.code || cp in '0'.code..'9'.code
+        }
+        if (Character.isLetter(cp)) return true
+        return when (Character.getType(cp)) {
+            Character.DECIMAL_DIGIT_NUMBER.toInt(),
+            Character.LETTER_NUMBER.toInt(),
+            Character.OTHER_NUMBER.toInt(),
+            -> true
+            else -> false
+        }
+    }
+
+    internal fun partsOf(title: String): Set<String> {
+        val normalized = if (needsNfkc(title)) Normalizer.normalize(title, Normalizer.Form.NFKC) else title
+        return PART.findAll(normalized).map { m ->
+            m.groupValues[1].replace('后', '後').ifEmpty { m.groupValues[2].ifEmpty { m.groupValues[3] }.trimStart('0') }
+        }.toSet()
+    }
+
+    /** Precomputed matching check when [entryKey], [entryParts], and [galleryKey] are already computed. */
+    internal fun matchesPrepared(
+        entryKey: String,
+        entryParts: Set<String>,
+        galleryKey: String,
+        galleryTitle: String,
+    ): Boolean {
+        if (entryKey.isEmpty() || galleryKey.isEmpty()) return false
+        val same = entryKey == galleryKey ||
+            (minOf(entryKey.length, galleryKey.length) >= MIN_CONTAINED && (entryKey in galleryKey || galleryKey in entryKey))
+        if (!same) return false
+        if (entryParts.isEmpty()) return true
+        val pb = partsOf(galleryTitle)
+        return pb.isEmpty() || entryParts.any { it in pb }
+    }
 
     fun matches(entryTitle: String, galleryTitle: String): Boolean {
         val a = key(entryTitle)
@@ -27,9 +113,10 @@ object AnthologyTitles {
         if (a.isEmpty() || b.isEmpty()) return false
         val same = a == b || (minOf(a.length, b.length) >= MIN_CONTAINED && (a in b || b in a))
         if (!same) return false
-        val pa = parts(entryTitle)
-        val pb = parts(galleryTitle)
-        return pa.isEmpty() || pb.isEmpty() || pa.any { it in pb }
+        val pa = partsOf(entryTitle)
+        if (pa.isEmpty()) return true
+        val pb = partsOf(galleryTitle)
+        return pb.isEmpty() || pa.any { it in pb }
     }
 }
 

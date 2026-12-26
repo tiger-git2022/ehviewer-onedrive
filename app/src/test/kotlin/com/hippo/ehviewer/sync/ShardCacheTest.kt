@@ -126,4 +126,27 @@ class ShardCacheTest {
         assertEquals("history", ShardedCategory.HISTORY.folderName)
         assertNull(ShardedCategory.of(SyncCategory.PROGRESS))
     }
+
+    @Test
+    fun buildReusesUnchangedShardFilesViaFingerprints() {
+        val list = records(1L..2_500L)
+        val before = cache.build(list, emptyList(), updatedAt = 1, deviceId = "a")
+        val untouchedFile = cache.shardFile(before.shards[0].hash)
+        val sentinelTime = 1_600_000_000_000L
+        assertTrue(untouchedFile.setLastModified(sentinelTime))
+
+        // Only shard 2 changes; shard 0 must be reused from fingerprint cache without being rewritten
+        val changed = list + record(9_000L)
+        val after = cache.build(changed, before.shards.map { it.minGid }, updatedAt = 2, deviceId = "a")
+        assertEquals(before.shards[0].hash, after.shards[0].hash)
+        assertEquals(sentinelTime, untouchedFile.lastModified())
+
+        // After deleting fingerprints.json, read() repopulates them so the next build still reuses shard 0
+        File(dir, "fingerprints.json").delete()
+        assertEquals(changed, cache.read(after))
+        assertTrue(File(dir, "fingerprints.json").exists())
+        val afterSecondEdit = cache.build(changed + record(9_001L), after.shards.map { it.minGid }, updatedAt = 3, deviceId = "a")
+        assertEquals(before.shards[0].hash, afterSecondEdit.shards[0].hash)
+        assertEquals(sentinelTime, untouchedFile.lastModified())
+    }
 }

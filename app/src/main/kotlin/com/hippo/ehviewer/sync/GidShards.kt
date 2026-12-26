@@ -158,6 +158,21 @@ object GidShards {
             add(gallery.gid).add(gallery.token).add(gallery.title).add(gallery.titleJpn).add(gallery.uploader)
             add(gallery.category).add(gallery.local).add(gallery.slot).add(gallery.titlesLookedUp)
         }
+
+        fun add(record: SyncGalleryRecord) = apply {
+            add(record.gid).add(record.time).add(record.queued)
+            val g = record.gallery
+            add(g.gid).add(g.token).add(g.title).add(g.titleJpn).add(g.thumbKey)
+            add(g.category).add(g.posted).add(g.uploader).add(g.rating.toRawBits())
+            val tags = g.simpleTags
+            if (tags == null) {
+                add(-1)
+            } else {
+                add(tags.size)
+                tags.forEach { add(it) }
+            }
+            add(g.pages).add(g.simpleLanguage).add(g.favoriteSlot)
+        }
     }
 
     /** Hex of the first 16 bytes of a SHA-256 digest: the name of a content addressed shard. */

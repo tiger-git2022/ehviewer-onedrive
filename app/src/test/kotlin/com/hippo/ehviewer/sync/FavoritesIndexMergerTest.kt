@@ -500,4 +500,25 @@ class FavoritesIndexMergerTest {
         assertTrue(OneDriveSync.shouldStartEhCheck(SyncTrigger.MANUAL, favoritesIndexDirty = false, localFavoritesDirty = false))
         assertTrue(OneDriveSync.shouldStartEhCheck(SyncTrigger.BACKGROUND, favoritesIndexDirty = false, localFavoritesDirty = false))
     }
+
+    @Test
+    fun pandaTitleMatchingExistingTitleDoesNotRetriggerMissingJapaneseTitles() {
+        // Removed local & cloud galleries whose API lookup returned empty ("") and whose PandaChaika default title
+        // equals gallery.title: must keep titleJpn = "" and never loop "Looked up 0 of N titles".
+        val sameTitle = "[Circle] Removed Gallery"
+        val local = listOf(gallery(10, title = sameTitle, titleJpn = null))
+        val cloud = CloudFavorites(
+            userKey = "a",
+            galleries = listOf(gallery(20, slot = 0, title = sameTitle, titleJpn = null)),
+            japaneseTitles = mapOf(10L to "", 20L to ""),
+            defaultTitles = mapOf(10L to "", 20L to ""),
+            pandaTitles = mapOf(10L to sameTitle, 20L to sameTitle),
+        )
+
+        assertEquals(emptyList(), FavoritesIndexMerger.missingJapaneseTitles(local, cloud, limit = 10))
+        val index = FavoritesIndexMerger.buildIndex(local, cloud, "dev", "", now = 1)
+        assertEquals("", index.galleries.first { it.gid == 10L }.titleJpn)
+        assertEquals("", index.galleries.first { it.gid == 20L }.titleJpn)
+        assertEquals(emptyList(), FavoritesIndexMerger.missingJapaneseTitles(index, limit = 10, defaultTitles = cloud.defaultTitles))
+    }
 }

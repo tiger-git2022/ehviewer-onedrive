@@ -1140,7 +1140,9 @@ object FavoritesIndexSync {
                 onBatch()
             }
             logcat(TAG) { "Looked up $found of ${missing.size} titles" }
-            return true
+            // Fork: returning false when nothing was actually still missing prevents startEhCheck() from endlessly
+            // enqueuing CloudFavoritesWork and skipping cleanTitleScanVersions.
+            return found > 0
         } finally {
             titleMutex.unlock()
         }

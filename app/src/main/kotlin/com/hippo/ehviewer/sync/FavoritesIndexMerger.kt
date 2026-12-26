@@ -245,7 +245,9 @@ object FavoritesIndexMerger {
         val localCandidates = ArrayList<IndexedGallery>()
         local.forEach { gallery ->
             if (!localGids.add(gallery.gid)) return@forEach
-            if (gallery.titleJpn == null) localCandidates += gallery
+            // Consistent with stillMissing(): once japaneseTitles holds an entry (including "" for removed galleries),
+            // this local favorite does not need another API lookup.
+            if (gallery.titleJpn == null && gallery.gid !in cloud.japaneseTitles) localCandidates += gallery
         }
         val cloudByGid = if (localCandidates.isEmpty()) {
             emptyMap()
@@ -379,6 +381,9 @@ object FavoritesIndexMerger {
         // None from the API (removed galleries, a few): the one of its archived raw copy, if found. The empty
         // Japanese title only says the API had nothing, the list title stays as the Japanese one
         val panda = cloud.pandaTitles[gid]?.takeIf { it.isNotEmpty() } ?: return withJpn
+        // Fork: when panda matches the existing title, keep withJpn (preserving titleJpn = "") instead of clearing
+        // titleJpn back to null and re-triggering endless "0 of N titles" lookups.
+        if (panda == withJpn.title) return withJpn
         return withDefaultTitle(withJpn.copy(titleJpn = withJpn.titleJpn?.ifEmpty { null }), panda)
     }
 

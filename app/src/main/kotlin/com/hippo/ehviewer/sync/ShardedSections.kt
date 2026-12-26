@@ -4,6 +4,8 @@ import java.io.File
 import kotlinx.serialization.EncodeDefault
 import kotlinx.serialization.KSerializer
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 
 /**
@@ -20,7 +22,12 @@ import kotlinx.serialization.json.Json
 const val SHARDED_STUB_VERSION = 2
 
 /** A category kept in shards, records keyed by gid. */
-class ShardedCategory<R>(val category: SyncCategory, val serializer: KSerializer<R>, val gidOf: (R) -> Long) {
+class ShardedCategory<R>(
+    val category: SyncCategory,
+    val serializer: KSerializer<R>,
+    val gidOf: (R) -> Long,
+    val fingerprintOf: ((List<R>) -> Long)? = null,
+) {
     /** `favorites` for `favorites.json.gz`. */
     val name = category.fileName.removeSuffix(".json.gz")
 
@@ -31,8 +38,13 @@ class ShardedCategory<R>(val category: SyncCategory, val serializer: KSerializer
     val folderName = name
 
     companion object {
-        val FAVORITES = ShardedCategory(SyncCategory.FAVORITES, SyncGalleryRecord.serializer()) { it.gid }
-        val HISTORY = ShardedCategory(SyncCategory.HISTORY, SyncGalleryRecord.serializer()) { it.gid }
+        private fun fingerprintRecords(records: List<SyncGalleryRecord>): Long = GidShards.Fingerprint().apply {
+            add(records.size)
+            records.forEach { add(it) }
+        }.value
+
+        val FAVORITES = ShardedCategory(SyncCategory.FAVORITES, SyncGalleryRecord.serializer(), { it.gid }, ::fingerprintRecords)
+        val HISTORY = ShardedCategory(SyncCategory.HISTORY, SyncGalleryRecord.serializer(), { it.gid }, ::fingerprintRecords)
 
         fun of(category: SyncCategory): ShardedCategory<*>? = when (category) {
             SyncCategory.FAVORITES -> FAVORITES
@@ -72,6 +84,8 @@ data class RecordShard<T>(
  */
 class ShardCache<R>(private val dir: File, private val json: Json, private val sharded: ShardedCategory<R>) {
     private val manifestFile = File(dir, MANIFEST_FILE)
+    private val fingerprintsFile = File(dir, FINGERPRINTS_FILE)
+    private val fingerprintsSerializer = MapSerializer(String.serializer(), Long.serializer())
 
     fun manifest(): SectionManifest? = runCatching { json.decodeFromString(SectionManifest.serializer(), manifestFile.readText()) }.getOrNull()
 
@@ -81,6 +95,11 @@ class ShardCache<R>(private val dir: File, private val json: Json, private val s
 
     /** All shards of [manifest] are here. */
     fun hasAll(manifest: SectionManifest) = manifest.shards.all { shardFile(it.hash).exists() }
+
+    private fun fingerprints(): MutableMap<String, Long> = runCatching { json.decodeFromString(fingerprintsSerializer, fingerprintsFile.readText()) }
+        .getOrNull()
+        .orEmpty()
+        .toMutableMap()
 
     /** The records of [manifest], read as [serializer] (the records, or only what a baseline needs of them). */
     fun <T> read(manifest: SectionManifest, serializer: KSerializer<T>): List<T> {
@@ -94,7 +113,26 @@ class ShardCache<R>(private val dir: File, private val json: Json, private val s
         return result
     }
 
-    fun read(manifest: SectionManifest): List<R> = read(manifest, sharded.serializer)
+    fun read(manifest: SectionManifest): List<R> {
+        val fpFn = sharded.fingerprintOf ?: return read(manifest, sharded.serializer)
+        val shardSerializer = RecordShard.serializer(sharded.serializer)
+        val result = ArrayList<R>(manifest.count)
+        val fingerprints = fingerprints()
+        var dirty = false
+        manifest.shards.forEach { shard ->
+            val file = GidShards.readGzip(json, shardSerializer, shardFile(shard.hash))
+            OneDriveSyncMerger.checkVersion(file.version)
+            if (shard.hash !in fingerprints) {
+                fingerprints[shard.hash] = fpFn(file.items)
+                dirty = true
+            }
+            result += file.items
+        }
+        if (dirty) {
+            GidShards.writeAtomically(fingerprintsFile, json.encodeToString(fingerprintsSerializer, fingerprints))
+        }
+        return result
+    }
 
     /**
      * The records of [manifest] when some of its shards are gone for good: those of the shards here, and for the gid
@@ -122,13 +160,44 @@ class ShardCache<R>(private val dir: File, private val json: Json, private val s
     /**
      * The manifest of [records] (sorted by gid, one per gid), written in shards here: in the ranges of [bounds] (the min
      * gids of the cloud manifest), so the shards the change does not touch come out the same and need no upload.
+     * Fork: caches per-shard content fingerprints so unchanged shards are reused on disk without re-serializing and
+     * re-gzipping every shard on every edit.
      */
     fun build(records: List<R>, bounds: List<Long>, updatedAt: Long, deviceId: String): SectionManifest {
         val gids = LongArray(records.size) { sharded.gidOf(records[it]) }
         val shardSerializer = RecordShard.serializer(sharded.serializer)
+        val fpFn = sharded.fingerprintOf
+        val fingerprints = if (fpFn != null) fingerprints() else null
+        val byFingerprint = fingerprints?.let { map ->
+            HashMap<Long, String>(map.size * 2).apply { map.forEach { (hash, fp) -> put(fp, hash) } }
+        }
+        var dirtyFingerprints = false
         val shards = GidShards.split(gids, bounds).filter { it.count > 0 }.map { range ->
-            val hashed = GidShards.writeHashed(json, shardSerializer, RecordShard(items = records.subList(range.from, range.to).toList()), dir, SHARD_PREFIX)
-            ManifestShard(hash = hashed.hash, minGid = range.minGid, count = range.count, size = hashed.size)
+            val slice = records.subList(range.from, range.to)
+            val fp = fpFn?.invoke(slice)
+            val known = if (fp != null && byFingerprint != null) {
+                byFingerprint[fp]?.takeIf { shardFile(it).let { f -> f.exists() && f.length() > 0L } }
+            } else {
+                null
+            }
+            if (known != null) {
+                ManifestShard(hash = known, minGid = range.minGid, count = range.count, size = shardFile(known).length())
+            } else {
+                val hashed = GidShards.writeHashed(json, shardSerializer, RecordShard(items = slice), dir, SHARD_PREFIX)
+                if (fp != null && fingerprints != null && byFingerprint != null) {
+                    fingerprints[hashed.hash] = fp
+                    byFingerprint[fp] = hashed.hash
+                    dirtyFingerprints = true
+                }
+                ManifestShard(hash = hashed.hash, minGid = range.minGid, count = range.count, size = hashed.size)
+            }
+        }
+        if (fingerprints != null) {
+            val listed = shards.mapTo(HashSet(shards.size * 2)) { it.hash }
+            val pruned = fingerprints.keys.retainAll { it in listed || shardFile(it).let { f -> f.exists() && f.length() > 0L } }
+            if (dirtyFingerprints || pruned || (shards.isNotEmpty() && !fingerprintsFile.exists())) {
+                GidShards.writeAtomically(fingerprintsFile, json.encodeToString(fingerprintsSerializer, fingerprints))
+            }
         }
         return SectionManifest(updatedAt = updatedAt, deviceId = deviceId, count = records.size, shards = shards)
     }
@@ -139,12 +208,19 @@ class ShardCache<R>(private val dir: File, private val json: Json, private val s
             val hash = hashOf(file.name)
             if (hash != null && hash !in keep || file.name.endsWith(".tmp") || file.name.endsWith(".download")) file.delete()
         }
+        if (sharded.fingerprintOf != null && fingerprintsFile.exists()) {
+            val fingerprints = fingerprints()
+            if (fingerprints.keys.retainAll { it in keep }) {
+                GidShards.writeAtomically(fingerprintsFile, json.encodeToString(fingerprintsSerializer, fingerprints))
+            }
+        }
     }
 
     fun delete() = dir.deleteRecursively()
 
     companion object {
         const val MANIFEST_FILE = "manifest.json"
+        private const val FINGERPRINTS_FILE = "fingerprints.json"
         const val SHARD_PREFIX = "shard-"
 
         /** The hash of a shard file name, null for another file. Hashes are those of [GidShards.writeHashed]. */
