@@ -127,7 +127,12 @@ object OneDriveSync {
     private val SHARD_GRACE = 1.hours
 
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
-    private val mutex = Mutex()
+    private val syncLock = SyncLockCoordinator()
+
+    private suspend inline fun <T> withSyncLock(action: () -> T): T = syncLock.withLock(
+        onPendingAfterUnlock = { resume -> scheduleChangeSync(resume = resume) },
+        action = action,
+    )
 
     private val mutableRunning = MutableStateFlow(false)
     val running: StateFlow<Boolean> = mutableRunning.asStateFlow()
@@ -337,9 +342,6 @@ object OneDriveSync {
     private var dueAt = 0L
 
     @Volatile
-    private var pendingAfterSync = false
-
-    @Volatile
     private var inForeground = false
 
     private var launchSyncDone = false
@@ -441,10 +443,7 @@ object OneDriveSync {
         if (!autoSyncAllowed || !OneDriveSyncState.syncOnChange.value) return
         synchronized(debounceLock) {
             mutableChangesPending.value = true
-            if (mutex.isLocked) {
-                pendingAfterSync = true
-                return
-            }
+            if (syncLock.deferIfLocked(resume)) return
             if (!inForeground) {
                 enqueueOneDriveCatchUpWork(appCtx)
                 return
@@ -503,7 +502,8 @@ object OneDriveSync {
     /** The app went to the background: let WorkManager sync the changes the countdown has not synced yet. */
     private fun handOffPendingChanges() {
         val pending = synchronized(debounceLock) {
-            val pending = debounceJob != null || pendingAfterSync
+            val hadDeferred = syncLock.consumePending()
+            val pending = debounceJob != null || hadDeferred
             debounceJob?.cancel()
             debounceJob = null
             // Fork: the countdown and its five minutes are kept for when the app comes back, see scheduleChangeSync
@@ -511,7 +511,6 @@ object OneDriveSync {
                 batchStartedAt = 0L
                 dueAt = 0L
             }
-            pendingAfterSync = false
             mutableChangeSyncCountdown.value = null
             pending
         }
@@ -552,9 +551,11 @@ object OneDriveSync {
         return account
     }
 
-    suspend fun signOut() = mutex.withLock {
+    suspend fun signOut() = withSyncLock {
         OneDriveClient.signOut()
         mutableChangesPending.value = false
+        clearChangeCountdown()
+        syncLock.consumePending()
         OneDriveSyncState.withMutableSnapshot {
             it[OneDriveSyncState.accountId] = null
             it[OneDriveSyncState.accountName] = null
@@ -654,50 +655,50 @@ object OneDriveSync {
     }
 
     suspend fun sync(trigger: SyncTrigger): Result<SyncReport> = withContext(Dispatchers.IO) {
-        val result: Result<SyncReport> = mutex.withLock {
-            mutableRunning.value = true
-            // This sync takes every change made so far; a change from now on schedules the next one
-            mutableChangesPending.value = false
-            try {
-                val start = SystemClock.elapsedRealtime()
-                val report = withContext(SyncWrite()) { doSync(trigger) }
-                // Fork: after it went through: a failed sync leaves the countdown to try again
-                clearChangeCountdown()
-                logcat(TAG) { "Sync ($trigger) finished in ${SystemClock.elapsedRealtime() - start} ms" }
-                Result.success(report)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Throwable) {
-                logcat(TAG, e)
-                Result.failure<SyncReport>(e)
-            } finally {
-                mutableRunning.value = false
-                mutableProgress.value = null
+        try {
+            val result: Result<SyncReport> = syncLock.withRawLock {
+                mutableRunning.value = true
+                // This sync takes every change made so far; a change from now on schedules the next one
+                mutableChangesPending.value = false
+                try {
+                    val start = SystemClock.elapsedRealtime()
+                    val report = withContext(SyncWrite()) { doSync(trigger) }
+                    // Fork: after it went through: a failed sync leaves the countdown to try again
+                    clearChangeCountdown()
+                    logcat(TAG) { "Sync ($trigger) finished in ${SystemClock.elapsedRealtime() - start} ms" }
+                    Result.success(report)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    logcat(TAG, e)
+                    Result.failure<SyncReport>(e)
+                } finally {
+                    mutableRunning.value = false
+                    mutableProgress.value = null
+                }
             }
+            result.onSuccess { report ->
+                launchSyncSucceeded = true
+                AutoDownload.clearIssue(AutoDownloadIssueStage.SYNC_ONEDRIVE)
+                OneDriveSyncState.withMutableSnapshot {
+                    it[OneDriveSyncState.lastSyncTime] = now()
+                    it[OneDriveSyncState.lastSyncFailed] = report.devicesError != null || report.indexError != null
+                    it[OneDriveSyncState.lastSyncSummary] = summarize(report)
+                }
+            }.onFailure { e ->
+                if (AutoDownload.isQueueOn) {
+                    AutoDownload.reportIssue(AutoDownloadIssueStage.SYNC_ONEDRIVE, e)
+                }
+                OneDriveSyncState.withMutableSnapshot {
+                    it[OneDriveSyncState.lastSyncTime] = now()
+                    it[OneDriveSyncState.lastSyncFailed] = true
+                    it[OneDriveSyncState.lastSyncSummary] = e.syncMessage()
+                }
+            }
+            result
+        } finally {
+            syncLock.drainPending { resume -> scheduleChangeSync(resume = resume) }
         }
-        result.onSuccess { report ->
-            launchSyncSucceeded = true
-            AutoDownload.clearIssue(AutoDownloadIssueStage.SYNC_ONEDRIVE)
-            OneDriveSyncState.withMutableSnapshot {
-                it[OneDriveSyncState.lastSyncTime] = now()
-                it[OneDriveSyncState.lastSyncFailed] = report.devicesError != null || report.indexError != null
-                it[OneDriveSyncState.lastSyncSummary] = summarize(report)
-            }
-        }.onFailure { e ->
-            if (AutoDownload.isQueueOn) {
-                AutoDownload.reportIssue(AutoDownloadIssueStage.SYNC_ONEDRIVE, e)
-            }
-            OneDriveSyncState.withMutableSnapshot {
-                it[OneDriveSyncState.lastSyncTime] = now()
-                it[OneDriveSyncState.lastSyncFailed] = true
-                it[OneDriveSyncState.lastSyncSummary] = e.syncMessage()
-            }
-        }
-        val rerun = synchronized(debounceLock) {
-            pendingAfterSync.also { pendingAfterSync = false }
-        }
-        if (rerun) scheduleChangeSync()
-        result
     }
 
     /**
@@ -782,7 +783,7 @@ object OneDriveSync {
         if (!OneDriveClient.isSupported || !OneDriveSyncState.isSignedIn || !OneDriveSyncState.exportFavoritesIndex.value) return null
         return try {
             withContext(Dispatchers.IO) {
-                mutex.withLock {
+                withSyncLock {
                     val account = OneDriveClient.currentAccount() ?: throw OneDriveAuthException(appCtx.getString(R.string.onedrive_sync_not_signed_in))
                     updateAccount(account)
                     FavoritesIndexSync.sync(ensureDeviceId(), deviceName, reportToWork = true)
@@ -1315,7 +1316,7 @@ object OneDriveSync {
      * secrets). Returns how many changed. The next manual sync uploads them as this device's own.
      */
     suspend fun restoreSettings(backup: DeviceSettings): Int = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        withSyncLock {
             val local = SettingsSection.collect(null, 0)
             val restored = backup.settings.filterKeys { OneDriveSyncMerger.isSyncableSetting(it) }
             val counts = SettingsSection.apply(local, restored)
@@ -1538,7 +1539,7 @@ object OneDriveSync {
 
     /** Deletes everything this app stored on OneDrive. The next sync uploads the data of this device again. */
     suspend fun clearCloudData() = withContext(Dispatchers.IO) {
-        mutex.withLock {
+        withSyncLock {
             OneDriveClient.delete(ROOT_FOLDER)
             resetCloudState()
             OneDriveSyncState.withMutableSnapshot {
@@ -1560,3 +1561,71 @@ private class SyncGalleryStamp(val gid: Long, val time: Long, val queued: Long =
 
 /** Fork: the gallery of every record of a baseline read as [SyncGalleryStamp]: the merge never takes it. */
 private val BaselineGallery = SyncGallery(gid = 0, token = "")
+
+/**
+ * Fork: coordinates [OneDriveSync]'s mutex with deferred change-sync scheduling. Any caller holding the mutex
+ * (including [OneDriveSync.uploadFavoritesIndex] during background cloud-favorites work) drains deferred change
+ * notifications once it unlocks, so local changes made while the lock is held resume their countdown instead of
+ * staying stuck on the static clock icon.
+ */
+internal class SyncLockCoordinator(@PublishedApi internal val mutex: Mutex = Mutex()) {
+    private val stateLock = Any()
+    private var pendingAfterLock = false
+    private var resumeAfterLock = false
+
+    val isLocked: Boolean get() = mutex.isLocked
+
+    /**
+     * Records a change-sync request if [mutex] is currently held and returns true (caller should defer); returns
+     * false if the lock is free so the caller can start or update its countdown immediately.
+     */
+    fun deferIfLocked(resume: Boolean): Boolean = synchronized(stateLock) {
+        if (!mutex.isLocked) return false
+        if (!pendingAfterLock) {
+            resumeAfterLock = resume
+        } else if (!resume) {
+            // A fresh change after a deferred foreground resume needs a full debounce window
+            resumeAfterLock = false
+        }
+        pendingAfterLock = true
+        true
+    }
+
+    /** Consumes and returns whether a deferred change was waiting (e.g. when handing off to background work). */
+    fun consumePending(): Boolean = synchronized(stateLock) {
+        val hadPending = pendingAfterLock
+        pendingAfterLock = false
+        resumeAfterLock = false
+        hadPending
+    }
+
+    /** Runs [action] under [mutex] without draining yet; pair with [drainPending] in a surrounding finally block. */
+    suspend inline fun <T> withRawLock(action: () -> T): T = mutex.withLock(action = action)
+
+    /** Invokes [onPending] if any change was deferred while locked. */
+    inline fun drainPending(onPending: (resume: Boolean) -> Unit) {
+        val resume = takePending()
+        if (resume != null) onPending(resume)
+    }
+
+    /** Runs [action] under [mutex], draining any deferred change-sync request after releasing the lock. */
+    suspend inline fun <T> withLock(
+        onPendingAfterUnlock: (resume: Boolean) -> Unit,
+        action: () -> T,
+    ): T {
+        try {
+            return mutex.withLock(action = action)
+        } finally {
+            drainPending(onPendingAfterUnlock)
+        }
+    }
+
+    @PublishedApi
+    internal fun takePending(): Boolean? = synchronized(stateLock) {
+        if (!pendingAfterLock) return null
+        val resume = resumeAfterLock
+        pendingAfterLock = false
+        resumeAfterLock = false
+        resume
+    }
+}
