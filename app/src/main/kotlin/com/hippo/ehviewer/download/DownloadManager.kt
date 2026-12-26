@@ -971,6 +971,10 @@ object DownloadManager : OnSpiderListener, CoroutineScope {
         }
     }
 
+    override fun onArchiveFailure(error: String) {
+        mCurrentTaskLastError = appCtx.getString(R.string.download_archive_failed, error)
+    }
+
     override fun onFinish(finished: Int, downloaded: Int, total: Int, failed: Boolean) {
         launch {
             mSpeedReminder.onFinish()

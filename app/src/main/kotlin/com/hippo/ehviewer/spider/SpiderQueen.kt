@@ -160,6 +160,13 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
         }
     }
 
+    private fun notifyArchiveFailure(error: Throwable) {
+        val message = error.message?.takeIf { it.isNotBlank() } ?: error::class.java.simpleName
+        synchronized(mSpiderListeners) {
+            mSpiderListeners.forEach { it.onArchiveFailure(message) }
+        }
+    }
+
     private fun notifyAllPageDownloaded(failed: Boolean) {
         val (finished, downloaded, total) = downloadCounts()
         synchronized(mSpiderListeners) {
@@ -268,8 +275,10 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
     private val prepareScope = CoroutineScope(coroutineContext + SupervisorJob())
     private val prepareJob = prepareScope.async { doPrepare() }
     private val archiveJob = launch(start = CoroutineStart.LAZY) {
-        val failed = spiderDen.archive()
-        notifyAllPageDownloaded(failed)
+        val error = spiderDen.archive(fallbackPages = chapterSlice?.pageCount ?: pageStates.size)
+        // Fork: tell why packing the CBZ failed, else the download only shows "failed" with every page there
+        if (error != null) notifyArchiveFailure(error)
+        notifyAllPageDownloaded(failed = error != null)
     }
 
     private suspend fun doPrepare() {
@@ -503,6 +512,9 @@ class SpiderQueen private constructor(val galleryInfo: GalleryInfo) : CoroutineS
         fun onPageSuccess(index: Int, finished: Int, downloaded: Int, total: Int) {}
         fun onPageFailure(index: Int, error: String?, finished: Int, downloaded: Int, total: Int) {}
         fun onFinish(finished: Int, downloaded: Int, total: Int, failed: Boolean) {}
+
+        /** Fork: every page is there but packing them into the CBZ failed with [error]; [onFinish] follows. */
+        fun onArchiveFailure(error: String) {}
         fun onPageReady(index: Int) {}
     }
 

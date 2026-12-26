@@ -55,6 +55,7 @@ import io.ktor.client.statement.HttpResponse
 import io.ktor.client.statement.bodyAsChannel
 import io.ktor.client.statement.request
 import java.util.concurrent.locks.ReentrantReadWriteLock
+import kotlin.coroutines.cancellation.CancellationException
 import kotlin.concurrent.read
 import kotlin.concurrent.write
 import okio.Path
@@ -263,7 +264,7 @@ class SpiderDen(val info: GalleryInfo) {
                 }
             }
         }
-        val source = requireNotNull(findImageFile(index)) { "Source $index not found!" }
+        val source = requireNotNull(findImageFile(index)) { "Page ${index + 1} not found in the download folder" }
         return object : PathSource {
             override val source = source
             override val type by lazy {
@@ -274,16 +275,20 @@ class SpiderDen(val info: GalleryInfo) {
         }
     }
 
-    suspend fun archive() = saveAsCbz && downloadDir?.run {
-        resolve(archiveName).let { file ->
-            runCatching {
-                archiveTo(file)
-            }.onFailure {
-                file.delete()
-                logcat(it)
-            }.isFailure
-        }
-    } == true
+    /**
+     * Fork: packs the downloaded pages into the CBZ when saving as CBZ. Returns the error that stopped it (null when
+     * archived or not saving as CBZ), so the download list and the auto-download banner can tell why it failed.
+     */
+    suspend fun archive(fallbackPages: Int = 0): Throwable? {
+        if (!saveAsCbz) return null
+        val file = downloadDir?.resolve(archiveName) ?: return null
+        return runCatching {
+            archiveTo(file, fallbackPages)
+        }.onFailure {
+            file.delete()
+            logcat(it)
+        }.exceptionOrNull()
+    }
 
     // Postpone this to `SpiderQueen.stop` because files may still be in use by reader
     suspend fun postArchive(): Boolean {
@@ -304,25 +309,44 @@ class SpiderDen(val info: GalleryInfo) {
     // Fork: or "<gid>.zip", the archive a download of PandaChika or 紳士漫畫 saves, whose pages are in no other file
     suspend fun exportAsCbz(file: Path) = downloadDir!!.run { find(archiveName) ?: find("$gid.zip") }?.sendTo(file) ?: archiveTo(file)
 
-    private suspend fun archiveTo(file: Path) = resourceScope {
-        val comicInfo = closeable {
-            val f = downloadDir!! / COMIC_INFO_FILE
-            if (!f.exists()) {
-                writeComicInfo()
-            } else if (info.pages == 0) {
-                info.pages = readComicInfo(f)!!.pageCount
-            }
-            f.openFileDescriptor("r")
+    /**
+     * Fork: the ComicInfo.xml to pack, written first if missing. Fetching the metadata (E-Hentai API) or saving the
+     * artists may fail: then it is written from the metadata at hand, and the CBZ goes without it if even that fails,
+     * rather than failing a download whose pages are all there.
+     */
+    private suspend fun prepareComicInfo(): Path? {
+        val f = downloadDir!! / COMIC_INFO_FILE
+        if (f.exists()) {
+            if (info.pages == 0) readComicInfo(f)?.let { info.pages = it.pageCount }
+            return f
         }
-        val pages = info.pages
+        runCatching { writeComicInfo() }.onFailure { e ->
+            if (e is CancellationException) throw e
+            logcat(e)
+            runCatching { writeComicInfo(fetchMetadata = false) }.onFailure {
+                if (it is CancellationException) throw it
+                logcat(it)
+            }
+        }
+        return f.takeIf { it.exists() }
+    }
+
+    private suspend fun archiveTo(file: Path, fallbackPages: Int = 0) = resourceScope {
+        val comicInfoFile = prepareComicInfo()
+        val comicInfo = comicInfoFile?.let { f -> closeable { f.openFileDescriptor("r") } }
+        // Fork: the pages the spider counted when no metadata told them (the API may be unreachable)
+        val pages = info.pages.takeIf { it > 0 } ?: fallbackPages
+        // Fork: a CBZ of no page would stand in for the pages, which are deleted once archived
+        check(pages > 0) { "Unknown page count of gallery $gid" }
         // Fork: of a download of some pages, only those, under the names of their pages in the gallery
         val indices = PartialDownloads.indices(gid, pages) ?: (0 until pages).toList()
-        val (fdBatch, names) = indices.parMap { idx ->
+        val entries = indices.parMap { idx ->
             val f = autoCloseable { getImageSource(idx) }
             closeable { f.source.openFileDescriptor("r") }.fd to perFilename(idx, f.type)
-        }.run { plus(comicInfo.fd to COMIC_INFO_FILE) }.unzip()
+        }
+        val (fdBatch, names) = (if (comicInfo != null) entries + (comicInfo.fd to COMIC_INFO_FILE) else entries).unzip()
         val arcFd = closeable { file.openFileDescriptor("rw") }
-        archiveFdBatch(fdBatch.toIntArray(), names.toTypedArray(), arcFd.fd, indices.size + 1)
+        archiveFdBatch(fdBatch.toIntArray(), names.toTypedArray(), arcFd.fd, names.size)
     }
 
     suspend fun initDownloadDirIfExist() {

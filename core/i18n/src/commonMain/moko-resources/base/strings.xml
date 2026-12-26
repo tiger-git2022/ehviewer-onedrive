@@ -844,6 +844,7 @@
     <!-- Fork: galleries E-Hentai removed, restored from PandaChika -->
     <string name="pandachaika_badge">Restored</string>
     <string name="pandachaika_no_backup">PandaChika has no backup of it either</string>
+    <string name="download_archive_failed">Failed to pack CBZ: %s</string>
     <string name="pandachaika_restored_note">Removed from E-Hentai. Shown from its backup on PandaChika: no previews, download it to read.</string>
     <string name="pandachaika_preview_loading">Removed from E-Hentai. Loading preview index from PandaChika backup…</string>
     <string name="pandachaika_preview_ready_remote">Removed from E-Hentai. Previews load on demand from the PandaChika archive; download it to read.</string>
