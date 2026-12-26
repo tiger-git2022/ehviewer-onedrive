@@ -6,13 +6,18 @@ import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.selection.SelectionContainer
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DoneAll
@@ -21,6 +26,7 @@ import androidx.compose.material.icons.filled.PauseCircleOutline
 import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.SyncProblem
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.IconButtonDefaults
@@ -33,7 +39,9 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -71,6 +79,7 @@ import com.hippo.ehviewer.ui.settings.stepProgressLine
 import com.hippo.ehviewer.ui.settings.stepProgressText
 import com.hippo.ehviewer.ui.settings.syncProgressLine
 import com.hippo.ehviewer.ui.settings.syncProgressText
+import com.hippo.ehviewer.util.addTextToClipboard
 import kotlinx.coroutines.CoroutineScope
 import moe.tarsin.snackbar
 import splitties.init.appCtx
@@ -279,6 +288,55 @@ fun OneDriveSyncProgressBanner(onHeightChanged: (Int) -> Unit, modifier: Modifie
     if (shown) last[0] = text to fraction
     val lastIssue = remember { arrayOfNulls<AutoDownloadIssue>(1) }
     if (autoDownloadIssue != null) lastIssue[0] = autoDownloadIssue
+    var showIssueDialog by remember { mutableStateOf(false) }
+    val activeIssue = autoDownloadIssue
+    if (showIssueDialog && activeIssue != null) {
+        AlertDialog(
+            onDismissRequest = { showIssueDialog = false },
+            title = {
+                Text(
+                    text = stringResource(
+                        id = R.string.onedrive_sync_auto_download_failed_title,
+                        stringResource(id = activeIssue.stage.labelRes),
+                    ),
+                )
+            },
+            text = {
+                SelectionContainer(
+                    modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState()),
+                ) {
+                    Text(
+                        text = activeIssue.message,
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            },
+            confirmButton = {
+                Row {
+                    TextButton(
+                        onClick = {
+                            with(context) { addTextToClipboard(activeIssue.message, useToast = true) }
+                        },
+                    ) {
+                        Text(text = stringResource(id = R.string.action_copy))
+                    }
+                    TextButton(
+                        onClick = {
+                            showIssueDialog = false
+                            AutoDownload.retryNow()
+                        },
+                    ) {
+                        Text(text = stringResource(id = R.string.onedrive_sync_auto_download_retry))
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showIssueDialog = false }) {
+                    Text(text = stringResource(id = R.string.select_text_close))
+                }
+            },
+        )
+    }
     // Fork: the height is measured around the animation, not on it: hidden, AnimatedVisibility lays out nothing at all,
     // so its own size was never reported as 0 and the list kept the room of the last bar, an empty gap below the search
     // bar. Not set to 0 when leaving the screen: the page saves the height to restore the same top padding on coming
@@ -333,16 +391,21 @@ fun OneDriveSyncProgressBanner(onHeightChanged: (Int) -> Unit, modifier: Modifie
                     modifier = Modifier.padding(top = 4.dp, bottom = 8.dp).floatingGlass(glass, shape, color.copy(alpha = 0.82f)),
                 ) {
                     Row(
-                        verticalAlignment = Alignment.CenterVertically,
+                        verticalAlignment = Alignment.Top,
                         modifier = Modifier.fillMaxWidth().padding(start = 12.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
                     ) {
                         Icon(
                             imageVector = Icons.Default.ErrorOutline,
                             contentDescription = null,
                             tint = contentColor,
-                            modifier = Modifier.size(18.dp),
+                            modifier = Modifier.padding(top = 2.dp).size(18.dp),
                         )
-                        Column(modifier = Modifier.weight(1f).padding(start = 10.dp, end = 4.dp)) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clickable { showIssueDialog = true }
+                                .padding(start = 10.dp, end = 4.dp),
+                        ) {
                             Text(
                                 text = stringResource(
                                     id = R.string.onedrive_sync_auto_download_failed_title,
@@ -358,8 +421,10 @@ fun OneDriveSyncProgressBanner(onHeightChanged: (Int) -> Unit, modifier: Modifie
                                 text = shownIssue.message,
                                 style = MaterialTheme.typography.bodySmall,
                                 color = contentColor,
-                                maxLines = 3,
-                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier
+                                    .padding(top = 2.dp)
+                                    .heightIn(max = 220.dp)
+                                    .verticalScroll(rememberScrollState()),
                             )
                         }
                         TextButton(
