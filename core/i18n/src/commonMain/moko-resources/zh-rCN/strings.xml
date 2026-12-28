@@ -980,6 +980,8 @@
     <string name="pc_translate">电脑翻译</string>
     <string name="pc_translate_address">电脑地址，如 192.168.1.8:38765</string>
     <string name="pc_translate_badge_done">已翻译</string>
+    <string name="pc_translate_badge_done_version">已翻译 · 第%d版</string>
+    <string name="pc_translate_version">第%d版</string>
     <string name="pc_translate_badge_failed">电脑翻译失败</string>
     <string name="pc_translate_badge_on_pc">电脑翻译中</string>
     <string name="pc_translate_badge_queued">待发到电脑</string>

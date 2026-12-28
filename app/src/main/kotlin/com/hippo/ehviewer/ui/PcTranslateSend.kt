@@ -220,7 +220,16 @@ fun PcTranslateBadge(gid: Long, modifier: Modifier = Modifier) {
             Triple(stringResource(id = R.string.pc_translate_badge_retrying), colors.errorContainer, colors.onErrorContainer)
         item.state == PcState.QUEUED -> Triple(stringResource(id = R.string.pc_translate_badge_queued), colors.secondaryContainer, colors.onSecondaryContainer)
         item.state == PcState.ON_PC -> Triple(stringResource(id = R.string.pc_translate_badge_on_pc), colors.primaryContainer, colors.onPrimaryContainer)
-        item.state == PcState.DONE -> Triple(stringResource(id = R.string.pc_translate_badge_done), colors.tertiaryContainer, colors.onTertiaryContainer)
+        item.state == PcState.DONE -> Triple(
+            // A revised translation taken back again shows which version is on the card now
+            if (item.version >= 2) {
+                stringResource(id = R.string.pc_translate_badge_done_version, item.version)
+            } else {
+                stringResource(id = R.string.pc_translate_badge_done)
+            },
+            colors.tertiaryContainer,
+            colors.onTertiaryContainer,
+        )
         item.state == PcState.FAILED -> Triple(stringResource(id = R.string.pc_translate_badge_failed), colors.errorContainer, colors.onErrorContainer)
         else -> return
     }

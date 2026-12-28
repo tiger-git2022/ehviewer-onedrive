@@ -998,6 +998,8 @@
     <string name="pc_translate">PC translation</string>
     <string name="pc_translate_address">PC address, as 192.168.1.8:38765</string>
     <string name="pc_translate_badge_done">Translated</string>
+    <string name="pc_translate_badge_done_version">Translated · v%d</string>
+    <string name="pc_translate_version">v%d</string>
     <string name="pc_translate_badge_failed">PC failed</string>
     <string name="pc_translate_badge_on_pc">On the PC</string>
     <string name="pc_translate_badge_queued">To send</string>

@@ -66,6 +66,8 @@ data class PcItem(
     val backup: String? = null,
     /** All sent: the PC has it. */
     val sent: Boolean = false,
+    /** How many translations were taken back for it: 2 and more means a revised one replaced an earlier one. */
+    val version: Int = 0,
 )
 
 @Serializable
@@ -206,9 +208,17 @@ object PcTranslate {
                 lastFolderDay = today,
                 items = d.items + infos.associate {
                     // The original kept from a translation taken back before stays known: it is what is sent, and what
-                    // 「还原原版」 puts back
-                    val backup = d.items[it.gid]?.backup
-                    it.gid to PcItem(gid = it.gid, title = EhUtils.getSuitableTitle(it), folder = folder, state = PcState.QUEUED, time = now, backup = backup)
+                    // 「还原原版」 puts back; so does the count of translations taken back
+                    val old = d.items[it.gid]
+                    it.gid to PcItem(
+                        gid = it.gid,
+                        title = EhUtils.getSuitableTitle(it),
+                        folder = folder,
+                        state = PcState.QUEUED,
+                        time = now,
+                        backup = old?.backup,
+                        version = takenBefore(old),
+                    )
                 },
             )
         }
@@ -244,6 +254,17 @@ object PcTranslate {
 
     /** Anything left to do in the background: to send, or on the PC to take back. */
     fun hasWork() = items.value.values.any { it.state == PcState.QUEUED || it.state == PcState.ON_PC }
+
+    /**
+     * The translations taken back for [item] so far. Items taken back before versions were counted have none written
+     * down: as taken back once, the next one taken back is the second.
+     */
+    private fun takenBefore(item: PcItem?): Int = when {
+        item == null -> 0
+        item.version > 0 -> item.version
+        item.state == PcState.DONE || item.state == PcState.RESTORED -> 1
+        else -> 0
+    }
 
     // ---- the work ----
 
@@ -371,6 +392,7 @@ object PcTranslate {
                 time = now,
                 message = null,
                 sent = true,
+                version = takenBefore(existing),
             ) ?: PcItem(
                 gid = r.gid,
                 title = r.title?.takeIf { it.isNotEmpty() } ?: EhUtils.getSuitableTitle(info),
@@ -457,7 +479,7 @@ object PcTranslate {
             temp moveTo (dir / name)
             val keptBackup = backup ?: item.backup?.takeIf { dir.find(it) != null } ?: orig.takeIf { dir.find(it) != null }
             update(item.gid) {
-                it.copy(state = PcState.DONE, time = System.currentTimeMillis(), message = null, pages = pages, backup = keptBackup)
+                it.copy(state = PcState.DONE, time = System.currentTimeMillis(), message = null, pages = pages, backup = keptBackup, version = it.version + 1)
             }
         } finally {
             if (temp.exists()) temp.delete()

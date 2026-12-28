@@ -260,6 +260,7 @@ private fun PcItemRow(item: PcItem, moving: PcTransfer?) {
                     }
                     if (item.pages > 0 && item.state == PcState.ON_PC) add(stringResource(id = R.string.pc_translate_translated_of, item.translated, item.pages))
                     if (item.state == PcState.DONE) add(stringResource(id = R.string.pc_translate_pages, item.pages))
+                    if (item.state == PcState.DONE && item.version >= 2) add(stringResource(id = R.string.pc_translate_version, item.version))
                     item.message?.let { add(it) }
                     if (item.state == PcState.DONE && info != null && PcTranslate.hasBackup(info, item)) add(stringResource(id = R.string.pc_translate_has_backup))
                 }
