@@ -999,7 +999,7 @@
     <string name="pc_translate_folder_untranslated">%1$d 本 · %2$d 本未翻译完</string>
     <string name="pc_translate_has_backup">原版已备份</string>
     <string name="pc_translate_keep_original">保留原版</string>
-    <string name="pc_translate_keep_original_summary">取回译本时把原来的 cbz 改名成「编号.orig.cbz」留在下载文件夹里，可以一键还原</string>
+    <string name="pc_translate_keep_original_summary">取回译本时把原来的 cbz 改名成「编号.orig.cbz」留在下载文件夹里，可以一键还原；再发到电脑时发的也是它</string>
     <string name="pc_translate_moving">正在传：%s</string>
     <string name="pc_translate_new_folder">新建「%s」</string>
     <string name="pc_translate_new_folder_default">默认今天日期</string>
@@ -1028,6 +1028,9 @@
     <string name="pc_translate_delete_all_originals">删除所有原版备份</string>
     <string name="pc_translate_delete_all_originals_confirm">删除 %d 本译本旁边留着的原版？删了不能恢复。</string>
     <string name="pc_translate_no_originals">没有留着的原版</string>
+    <string name="pc_translate_remove_with_original">移出并删除原版</string>
+    <string name="pc_translate_remove_with_original_confirm">移出列表，同时删除和译本放在一起的原版？删了不能还原（电脑上收到的那份还在）。</string>
+    <string name="pc_translate_removed_with_original">已移出，原版已删除</string>
     <string name="pc_translate_searching">正在找电脑…</string>
     <string name="pc_translate_section_done">已取回 · %d</string>
     <string name="pc_translate_section_failed">失败 · %d</string>

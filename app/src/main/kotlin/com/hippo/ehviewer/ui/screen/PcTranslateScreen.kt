@@ -307,7 +307,23 @@ private fun PcItemRow(item: PcItem, moving: PcTransfer?) {
                         }
                         else -> Unit
                     }
-                    TextButton(onClick = { launch { PcTranslate.remove(item.gid) } }, shapes = ButtonDefaults.shapes()) {
+                    TextButton(
+                        onClick = {
+                            launch {
+                                // Taken back with the original kept: taken off the list, the original goes too, not left
+                                // behind for 「删除所有原版备份」, which no longer sees it once off the list
+                                val withBackup = item.state == PcState.DONE && info != null && PcTranslate.hasBackup(info, item)
+                                if (withBackup) {
+                                    awaitConfirmationOrCancel(confirmText = R.string.pc_translate_remove_with_original) {
+                                        Text(text = stringResource(id = R.string.pc_translate_remove_with_original_confirm))
+                                    }
+                                }
+                                PcTranslate.remove(item.gid, deleteBackup = withBackup)
+                                if (withBackup) snackbar(string(R.string.pc_translate_removed_with_original))
+                            }
+                        },
+                        shapes = ButtonDefaults.shapes(),
+                    ) {
                         Text(text = stringResource(id = if (item.state == PcState.QUEUED || item.state == PcState.ON_PC) R.string.pc_translate_cancel else R.string.pc_translate_remove))
                     }
                 }

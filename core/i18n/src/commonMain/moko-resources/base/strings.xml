@@ -1017,7 +1017,7 @@
     <string name="pc_translate_folder_untranslated">%1$d books · %2$d not translated</string>
     <string name="pc_translate_has_backup">original kept</string>
     <string name="pc_translate_keep_original">Keep the original</string>
-    <string name="pc_translate_keep_original_summary">When the translation comes back, the old archive is renamed to &lt;gid&gt;.orig.cbz in the download folder, to put it back later</string>
+    <string name="pc_translate_keep_original_summary">When the translation comes back, the old archive is renamed to &lt;gid&gt;.orig.cbz in the download folder, to put it back later (and to send when sent to the PC again)</string>
     <string name="pc_translate_moving">Moving %s</string>
     <string name="pc_translate_new_folder">New 「%s」</string>
     <string name="pc_translate_new_folder_default">Today\'s date</string>
@@ -1046,6 +1046,9 @@
     <string name="pc_translate_delete_all_originals">Delete all kept originals</string>
     <string name="pc_translate_delete_all_originals_confirm">Delete the %d original archives kept beside translated ones? This can\'t be undone.</string>
     <string name="pc_translate_no_originals">No originals kept</string>
+    <string name="pc_translate_remove_with_original">Remove and delete original</string>
+    <string name="pc_translate_remove_with_original_confirm">Remove from the list and delete the original archive kept beside the translated one? It can\'t be put back then (the PC still has the received copy).</string>
+    <string name="pc_translate_removed_with_original">Removed, original deleted</string>
     <string name="pc_translate_searching">Looking for the PC…</string>
     <string name="pc_translate_section_done">Taken back · %d</string>
     <string name="pc_translate_section_failed">Failed · %d</string>

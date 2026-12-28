@@ -98,9 +98,9 @@ private data class PcData(
 /**
  * Fork: 「发到电脑翻译」. Downloads are sent over the local network to EH 上传助手 on the PC (see [PcClient]), which
  * extracts them for manga-translator-ui; once translated and packed there, the archive is taken back here and replaces
- * the one of the download, the original kept beside it as "<gid>.orig.cbz" to put back. The list lives in
- * files/pc_translate.json, not in the database, whose schema stays the one of EhViewer; [PcTranslateWork] sends and
- * takes back in the background.
+ * the one of the download, the original kept beside it as "<gid>.orig.cbz" to put back (and to send, when sent again).
+ * The list lives in files/pc_translate.json, not in the database, whose schema stays the one of EhViewer;
+ * [PcTranslateWork] sends and takes back in the background.
  */
 object PcTranslate {
     private const val TAG = "PcTranslate"
@@ -149,7 +149,19 @@ object PcTranslate {
     fun deviceName(): String = OneDriveSync.deviceName
 
     /** The bytes of the archives of [infos], to show before sending. */
-    suspend fun sizeOf(infos: Collection<DownloadInfo>): Long = withIOContext { infos.sumOf { it.archiveFile?.let(::sizeOf)?.coerceAtLeast(0) ?: 0L } }
+    suspend fun sizeOf(infos: Collection<DownloadInfo>): Long = withIOContext { infos.sumOf { sendSource(it)?.let(::sizeOf)?.coerceAtLeast(0) ?: 0L } }
+
+    /**
+     * The archive to send for [info]: the original kept beside a translation taken back before, else the download's.
+     * Sent again after a translation came back, the translated archive would go to the PC as the new original (and it
+     * drops the original it kept on receiving it), so the kept original goes instead.
+     */
+    private fun sendSource(info: DownloadInfo): Path? {
+        val dir = info.downloadDir
+        val kept = items.value[info.gid]?.backup?.let { dir?.find(it) }
+            ?: dir?.run { find("${info.gid}.orig.cbz") ?: find("${info.gid}.orig.zip") }
+        return kept ?: info.archiveFile
+    }
 
     /**
      * The size of [path]: from its metadata, else from the file opened. A download folder picked with the system picker
@@ -193,19 +205,28 @@ object PcTranslate {
                 lastFolder = folder,
                 lastFolderDay = today,
                 items = d.items + infos.associate {
-                    it.gid to PcItem(gid = it.gid, title = EhUtils.getSuitableTitle(it), folder = folder, state = PcState.QUEUED, time = now)
+                    // The original kept from a translation taken back before stays known: it is what is sent, and what
+                    // 「还原原版」 puts back
+                    val backup = d.items[it.gid]?.backup
+                    it.gid to PcItem(gid = it.gid, title = EhUtils.getSuitableTitle(it), folder = folder, state = PcState.QUEUED, time = now, backup = backup)
                 },
             )
         }
         PcTranslateWork.start(appCtx)
     }
 
-    /** Takes [gid] off the list, telling the PC when it has it. The download stays as it is now. */
-    suspend fun remove(gid: Long) {
+    /**
+     * Takes [gid] off the list, telling the PC when it has it. The download stays as it is now; with [deleteBackup], the
+     * original kept beside the translation is deleted too, else it would be left behind where nothing lists it.
+     */
+    suspend fun remove(gid: Long, deleteBackup: Boolean = false) {
         val item = items.value[gid] ?: return
         val server = server
         if (item.state == PcState.ON_PC && server != null) {
             runCatching { PcClient.cancel(server, gid) }.onFailure { logcat(TAG, it) }
+        }
+        if (deleteBackup) {
+            runCatching { deleteBackup(gid) }.onFailure { logcat(TAG, it) }
         }
         edit { d -> d.copy(items = d.items - gid) }
     }
@@ -387,7 +408,7 @@ object PcTranslate {
 
     private suspend fun sendOne(server: PcServer, info: DownloadInfo, item: PcItem) {
         val dir = checkNotNull(info.downloadDir) { "No download folder" }
-        val archive = checkNotNull(info.archiveFile) { "No archive" }
+        val archive = checkNotNull(sendSource(info)) { "No archive" }
         val dirname = info.dirname ?: "${info.gid}"
         val files = listOfNotNull(archive to "${info.gid}.cbz", dir.find(COMIC_INFO_FILE)?.let { it to COMIC_INFO_FILE })
         val sizes = withIOContext { files.map { (path, _) -> sizeOf(path) } }
@@ -470,9 +491,12 @@ object PcTranslate {
         return true
     }
 
-    /** Downloads whose original is still kept beside the translated one. */
+    /**
+     * Downloads whose original is still kept beside the translated one. Only those taken back: one sent again keeps its
+     * original to send it and to put it back after, so it is not deleted with the others meanwhile.
+     */
     fun withBackup() = items.value.values.filter { item ->
-        DownloadManager.getDownloadInfo(item.gid)?.let { hasBackup(it, item) } == true
+        item.state == PcState.DONE && DownloadManager.getDownloadInfo(item.gid)?.let { hasBackup(it, item) } == true
     }
 
     /** The network failed, not the file or the PC: worth trying again by itself. */
