@@ -18,6 +18,7 @@ import com.hippo.ehviewer.restore.searchAccept
 import com.hippo.ehviewer.restore.searchCategories
 import com.hippo.ehviewer.ui.main.EXCLUDE_CHINESE_LANGUAGE_FILTER
 import com.hippo.ehviewer.ui.screen.FavoritedFilter
+import com.hippo.ehviewer.util.foldHanVariants
 import java.text.Normalizer
 import kotlin.math.abs
 import moe.tarsin.coroutines.runSuspendCatching
@@ -50,7 +51,8 @@ data class WnacgQuery(
     /**
      * Whether an album of [title] is one of the search: the site looks for the words anywhere in its titles, so a
      * short name ("も") finds most of its albums. One of a name of an artist, a group or a cosplayer has it in the
-     * brackets of its title, as "[サークル (作者)]" has them.
+     * brackets of its title, as "[サークル (作者)]" has them, in Simplified or Traditional Chinese or Japanese
+     * characters alike: the tag database writes "爱上陆", the titles "愛上陸".
      */
     fun accepts(title: String): Boolean {
         if (names.isEmpty()) return true
@@ -197,7 +199,8 @@ private val NAME_SEPARATORS = Regex("""\s*[、,，/&＆]\s*""")
 private val TITLE_BRACKETS = Regex("""[\[【]([^\]】]+)[\]】]""")
 private val SPACES = Regex("""\s+""")
 
-private fun nameKey(name: String) = name.replace(SPACES, "").lowercase()
+// "愛上陸" of the titles and "爱上陆" of the tag database the same: see foldHanVariants
+private fun nameKey(name: String) = foldHanVariants(name).replace(SPACES, "").lowercase()
 
 /** The names in the brackets of [title], as [nameKey]: "サークル", "作者" and both from "[サークル (作者)]". */
 fun bracketNames(title: String): Set<String> = TITLE_BRACKETS.findAll(title).flatMap { match ->
@@ -287,7 +290,7 @@ private const val PAGES_APART = 7
  */
 fun wnacgChineseKeys(title: String): List<String> = languageKeys(title, "ZH")
 
-/** The searches on 紳士漫畫 a page of it fetches at most. */
+/** The pages of the search on 紳士漫畫 a page of the list fetches at most. */
 private const val WNACG_MAX_PAGES = 5
 
 /**

@@ -7,6 +7,7 @@ import com.hippo.ehviewer.restore.BackupItem
 import com.hippo.ehviewer.restore.BackupMerger
 import com.hippo.ehviewer.restore.BackupMerger.Load
 import com.hippo.ehviewer.restore.BackupPage
+import com.hippo.ehviewer.util.foldHanVariants
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -59,7 +60,21 @@ class WnacgSearchTest {
         assertTrue(WnacgQuery("Some Artist Circle", null, null, listOf("Some Artist", "Circle")).accepts("[circle (some artist)] title"))
         // Words, parodies: anywhere
         assertTrue(WnacgQuery("blue archive", null).accepts("title (ブルーアーカイブ)"))
-        assertEquals(setOf("サークル(作者)", "サークル", "作者", "中国翻訳"), bracketNames("[サークル (作者)] title [中国翻訳]"))
+        // In Simplified Chinese characters, to compare
+        assertEquals(setOf("サークル(作者)", "サークル", "作者", "中国翻译"), bracketNames("[サークル (作者)] title [中国翻訳]"))
+    }
+
+    @Test
+    fun namesInSimplifiedOrTraditionalCharactersAlike() {
+        // The tag database writes the name in Simplified Chinese, the titles in Japanese
+        val oka = WnacgQuery("爱上陆", null, null, listOf("爱上陆"))
+        assertTrue(oka.accepts("[巽飛呂彦、愛上陸] 催眠性指導"))
+        assertTrue(oka.accepts("[50on! (愛上陸)] 催眠性指導"))
+        assertTrue(WnacgQuery("愛上陸", null, null, listOf("愛上陸")).accepts("[爱上陆] 标题"))
+        assertFalse(oka.accepts("[愛上] 愛上陸"))
+        assertEquals("爱上陆", foldHanVariants("愛上陸"))
+        assertEquals(foldHanVariants("樱"), foldHanVariants("桜"))
+        assertEquals("山下クロヲ abc", foldHanVariants("山下クロヲ abc"))
     }
 
     @Test

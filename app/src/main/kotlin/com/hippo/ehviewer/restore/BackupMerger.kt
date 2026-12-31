@@ -22,7 +22,8 @@ class BackupPage<T>(val items: List<BackupItem<T>>, val postedTimes: List<Long>,
  * page gets the galleries of the other site posted between its newest and its oldest (between the oldest of the page
  * before and its own oldest when appended), and the last page all those left. A gallery shows once, and not when
  * E-Hentai listed one of the same gid or title. One for each search: a refresh starts another. [sources] are the
- * searches on the other site, each fetched as far as needed, [maxPages] pages at most.
+ * searches on the other site, each fetched as far as needed, [maxPages] pages at most for a page of E-Hentai: the
+ * further pages of E-Hentai fetch more, and an appended page gets too those fetched late for the pages above it.
  *
  * [titleKeys] tells which titles are the same (the title as is by default), with the language of the gallery;
  * [moreTitles] can tell more titles of galleries of E-Hentai, asked only when a gallery of the other site would show.
@@ -72,6 +73,10 @@ open class BackupMerger<T>(
     private val upperOfKey = mutableMapOf<String, Long>()
     private val lowerOfKey = mutableMapOf<String, Long>()
 
+    // The newest the page refreshed may have: an appended page gets those up to it not shown yet, fetched too late for
+    // the pages above it (a page fetches [maxPages] at most)
+    private var refreshedUpper: Long? = null
+
     /** [page] of E-Hentai, loaded as [load] at [key], with the galleries of the other site for it in between. */
     suspend fun merge(load: Load, key: String?, ehPage: List<BaseGalleryInfo>, prev: String?, next: String?): List<BaseGalleryInfo> = mutex.withLock {
         // One already shown from the other site, listed by E-Hentai on a later page: once only, the list keys on the gid
@@ -96,7 +101,10 @@ open class BackupMerger<T>(
         } ?: return page
         next?.let { upperOfKey[it] = lower }
         prev?.let { lowerOfKey[it] = upper }
+        if (load == Load.Refresh) refreshedUpper = upper
         if (upper < lower) return page
+        // Fetched late for the pages above: they were the same as one of E-Hentai, or not fetched yet
+        val newest = if (load == Load.Append) maxOf(upper, refreshedUpper ?: upper) else upper
         runSuspendCatching { loadUntil(lower) }.onFailure {
             logcat(TAG, it)
             // Fork: shown below the loading indicator of a new search, see SearchProgress
@@ -104,7 +112,7 @@ open class BackupMerger<T>(
             onError(it)
             return page
         }
-        val inRange = { item: Item<T> -> item.posted in lower..upper && item.info.gid !in shown && item.info.gid !in ehGids }
+        val inRange = { item: Item<T> -> item.posted in lower..newest && item.info.gid !in shown && item.info.gid !in ehGids }
         if (loaded.none(inRange)) return page
         askMoreTitles(page)
         val hidden = hiddenKeys()
@@ -143,10 +151,12 @@ open class BackupMerger<T>(
 
     private suspend fun loadUntil(lower: Long) = sources.forEach { source ->
         with(source) {
-            while (hasMore && nextPage <= maxPages && oldestFetched >= lower) {
+            var fetchedNow = 0
+            while (hasMore && fetchedNow < maxPages && oldestFetched >= lower) {
                 reportSearchStatus(SiteStatus.Fetching(nextPage))
                 val result = fetch(nextPage)
                 nextPage++
+                fetchedNow++
                 hasMore = result.hasNext && result.postedTimes.isNotEmpty()
                 result.postedTimes.forEach { oldestFetched = minOf(oldestFetched, it) }
                 result.items.forEach { item ->
