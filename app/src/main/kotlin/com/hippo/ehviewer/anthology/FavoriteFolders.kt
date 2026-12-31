@@ -44,7 +44,7 @@ object FavoriteFolders {
         toDownload: Set<Long> = ToDownload.gids.value,
     ): List<String> {
         val result = LinkedHashSet<String>()
-        val cloud = favoriteName?.takeIf { it.isNotBlank() }
+        val cloud = (if (favoriteSlot != GalleryInfo.LOCAL_FAVORITED) favoriteName?.takeIf { it.isNotBlank() } else null)
             ?: cloudFolderName(favoriteSlot, slotNames)
             ?: cloudSlot?.let { cloudFolderName(it, slotNames) }
         if (cloud != null) result += cloud

@@ -9,6 +9,7 @@ import com.hippo.ehviewer.client.EhFilter
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.data.ListUrlBuilder
 import com.hippo.ehviewer.sync.FavoritesIndexSync
+import com.hippo.ehviewer.todownload.ToDownload
 import com.hippo.ehviewer.ui.main.EXCLUDE_CHINESE_LANGUAGE_FILTER
 import com.hippo.ehviewer.ui.main.isChinese
 import com.hippo.ehviewer.ui.main.languageSearchTag
@@ -207,7 +208,7 @@ fun searchAccept(lub: ListUrlBuilder, favoritedFilter: () -> FavoritedFilter): s
             if (cloudSlot != null) {
                 info.favoriteSlot = cloudSlot
                 info.favoriteName = Settings.favCat.getOrNull(cloudSlot)
-            } else if (EhDB.containLocalFavorites(info.gid)) {
+            } else if (EhDB.containLocalFavorites(info.gid) || ToDownload.contains(info.gid)) {
                 info.favoriteSlot = GalleryInfo.LOCAL_FAVORITED
             }
         }

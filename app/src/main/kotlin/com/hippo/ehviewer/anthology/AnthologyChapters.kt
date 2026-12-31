@@ -22,6 +22,7 @@ import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.client.TitleCreators
 import com.hippo.ehviewer.client.data.fillInfo
+import com.hippo.ehviewer.todownload.ToDownload
 import com.hippo.ehviewer.ui.screen.detailCache
 import com.hippo.ehviewer.util.FavouriteStatusRouter
 import com.hippo.ehviewer.wnacg.isWnacg
@@ -424,7 +425,7 @@ object AnthologyChapters {
             titles = listOfNotNull(jpnTitle, defaultTitle, entry.title),
         ).map { (ns, tag) -> "${ns.value}:$tag" }
         val simpleTags = (artistTags + langTags).distinct()
-        val isLocalFav = gid in localFavorites
+        val isLocalFav = gid in localFavorites || gid in toDownload
         val favName = if (isLocalFav) FavoriteFolders.localFolderName(gid, toDownload) else null
         val info = BaseGalleryInfo(
             gid = gid,
@@ -669,7 +670,7 @@ object AnthologyChapters {
         val matchedEntry = if (matchedIndex >= 0) tocContents?.entries?.get(matchedIndex) else null
 
         val (computedDef, computedJpn) = matchedEntry?.let(::formatTitles) ?: (null to null)
-        val localFavorited = runCatching { EhDB.containLocalFavorites(gid) }.getOrDefault(false)
+        val localFavorited = runCatching { EhDB.containLocalFavorites(gid) }.getOrDefault(false) || ToDownload.contains(gid)
         val favSlot = if (localFavorited) GalleryInfo.LOCAL_FAVORITED else GalleryInfo.NOT_FAVORITED
         val favName = if (localFavorited) FavoriteFolders.localFolderName(gid) else null
 

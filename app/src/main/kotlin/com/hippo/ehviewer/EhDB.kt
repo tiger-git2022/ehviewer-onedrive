@@ -45,7 +45,14 @@ import com.hippo.ehviewer.sync.OneDriveSync
 import com.hippo.ehviewer.sync.PendingProgress
 import com.hippo.ehviewer.sync.SyncCategory
 import com.hippo.ehviewer.todownload.ToDownload
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import okio.Path
 
 object EhDB {
@@ -193,6 +200,13 @@ object EhDB {
     suspend fun removeLocalFavorites(galleryInfo: GalleryInfo) {
         db.localFavoritesDao().deleteByKey(galleryInfo.gid)
         deleteGalleryInfo(galleryInfo.asEntity())
+        // Fork: clear stale LOCAL_FAVORITED slot when the gallery stays referenced by history or downloads
+        db.galleryDao().load(galleryInfo.gid)?.let {
+            if (it.favoriteSlot == GalleryInfo.LOCAL_FAVORITED) {
+                it.favoriteSlot = GalleryInfo.NOT_FAVORITED
+                db.galleryDao().update(it)
+            }
+        }
         // Fork: out of 「待下载」 too
         ToDownload.onFavoritesRemoved(listOf(galleryInfo.gid))
         OneDriveSync.notifyChanged(SyncCategory.FAVORITES)
@@ -203,6 +217,12 @@ object EhDB {
         galleryInfoList.forEach { galleryInfo ->
             db.localFavoritesDao().deleteByKey(galleryInfo.gid)
             deleteGalleryInfo(galleryInfo.asEntity())
+            db.galleryDao().load(galleryInfo.gid)?.let {
+                if (it.favoriteSlot == GalleryInfo.LOCAL_FAVORITED) {
+                    it.favoriteSlot = GalleryInfo.NOT_FAVORITED
+                    db.galleryDao().update(it)
+                }
+            }
         }
         ToDownload.onFavoritesRemoved(galleryInfoList.map { it.gid })
         OneDriveSync.notifyChanged(SyncCategory.FAVORITES)
@@ -214,7 +234,10 @@ object EhDB {
     }
 
     suspend fun putLocalFavorites(galleryInfo: GalleryInfo) {
-        putGalleryInfo(galleryInfo.asEntity())
+        val entity = galleryInfo.asEntity().apply {
+            if (favoriteSlot == GalleryInfo.NOT_FAVORITED) favoriteSlot = GalleryInfo.LOCAL_FAVORITED
+        }
+        putGalleryInfo(entity)
         db.localFavoritesDao().upsert(LocalFavoriteInfo(galleryInfo.gid))
         OneDriveSync.notifyChanged(SyncCategory.FAVORITES)
     }
@@ -222,7 +245,10 @@ object EhDB {
     suspend fun putLocalFavorites(galleryInfoList: Collection<GalleryInfo>) {
         if (galleryInfoList.isEmpty()) return
         galleryInfoList.forEach { galleryInfo ->
-            putGalleryInfo(galleryInfo.asEntity())
+            val entity = galleryInfo.asEntity().apply {
+                if (favoriteSlot == GalleryInfo.NOT_FAVORITED) favoriteSlot = GalleryInfo.LOCAL_FAVORITED
+            }
+            putGalleryInfo(entity)
             db.localFavoritesDao().upsert(LocalFavoriteInfo(galleryInfo.gid))
         }
         OneDriveSync.notifyChanged(SyncCategory.FAVORITES)
@@ -268,6 +294,13 @@ object EhDB {
 
     val localFavCount: Flow<Int>
         get() = db.localFavoritesDao().count()
+
+    // Fork: null until the first Room query completes, then the live set of local-favorite gids
+    val localFavGids: StateFlow<Set<Long>?> by lazy {
+        db.localFavoritesDao().gidsFlow()
+            .map<List<Long>, Set<Long>?> { it.toHashSet() }
+            .stateIn(CoroutineScope(SupervisorJob() + Dispatchers.IO), SharingStarted.Eagerly, null)
+    }
 
     fun searchLocalFav(keyword: String) = db.localFavoritesDao().joinListLazy("*$keyword*")
 

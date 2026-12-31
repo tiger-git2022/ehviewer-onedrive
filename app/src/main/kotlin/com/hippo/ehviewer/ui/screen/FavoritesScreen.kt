@@ -52,6 +52,8 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.paging.compose.collectAsLazyPagingItems
 import com.ehviewer.core.i18n.R
 import com.ehviewer.core.model.BaseGalleryInfo
+import com.ehviewer.core.model.GalleryInfo.Companion.LOCAL_FAVORITED
+import com.ehviewer.core.model.GalleryInfo.Companion.NOT_FAVORITED
 import com.ehviewer.core.ui.component.FAB_ANIMATE_TIME
 import com.ehviewer.core.ui.component.FabLayout
 import com.ehviewer.core.ui.component.ProvideSideSheetContent
@@ -85,6 +87,7 @@ import com.hippo.ehviewer.ui.main.OneDriveSyncIcon
 import com.hippo.ehviewer.ui.startDownload
 import com.hippo.ehviewer.ui.tools.awaitConfirmationOrCancel
 import com.hippo.ehviewer.ui.tools.awaitSelectItem
+import com.hippo.ehviewer.util.FavouriteStatusRouter
 import com.hippo.ehviewer.wnacg.isWnacg
 import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
@@ -392,10 +395,22 @@ fun AnimatedVisibilityScope.FavouritesScreen(navigator: DestinationsNavigator, v
                 runSwallowingWithUI {
                     if (srcCat == FavListUrlBuilder.FAV_CAT_LOCAL) { // Delete local fav
                         EhDB.removeLocalFavorites(info)
+                        info.forEach {
+                            if (it.favoriteSlot == LOCAL_FAVORITED) {
+                                it.favoriteSlot = NOT_FAVORITED
+                                it.favoriteName = null
+                                FavouriteStatusRouter.notify(it)
+                            }
+                        }
                     } else {
                         val delList = info.mapToLongArray(BaseGalleryInfo::gid)
                         EhEngine.modifyFavorites(delList, srcCat, -1)
                         FavoritesIndexSync.onMoved(delList.asList(), NO_CLOUD_SLOT)
+                        info.forEach {
+                            it.favoriteSlot = if (EhDB.containLocalFavorites(it.gid)) LOCAL_FAVORITED else NOT_FAVORITED
+                            it.favoriteName = null
+                            FavouriteStatusRouter.notify(it)
+                        }
                     }
                 }
                 // We refresh anyway as cloud data maybe partially modified
@@ -434,6 +449,12 @@ fun AnimatedVisibilityScope.FavouritesScreen(navigator: DestinationsNavigator, v
                                 EhEngine.addFavorites(galleryList, dstCat)
                                 FavoritesIndexSync.onAdded(moved, dstCat)
                                 EhDB.removeLocalFavorites(moved)
+                                val dstName = Settings.favCat.getOrNull(dstCat)
+                                moved.forEach {
+                                    it.favoriteSlot = dstCat
+                                    it.favoriteName = dstName
+                                    FavouriteStatusRouter.notify(it)
+                                }
                             }
                         } else if (dstCat == FavListUrlBuilder.FAV_CAT_LOCAL) {
                             // Move from cloud to local
@@ -443,6 +464,12 @@ fun AnimatedVisibilityScope.FavouritesScreen(navigator: DestinationsNavigator, v
                             val gidArray = info.mapToLongArray(BaseGalleryInfo::gid)
                             EhEngine.modifyFavorites(gidArray, srcCat, dstCat)
                             FavoritesIndexSync.onMoved(gidArray.asList(), dstCat)
+                            val dstName = Settings.favCat.getOrNull(dstCat)
+                            info.forEach {
+                                it.favoriteSlot = dstCat
+                                it.favoriteName = dstName
+                                FavouriteStatusRouter.notify(it)
+                            }
                         }
                     }
                     // We refresh anyway as cloud data maybe partially modified

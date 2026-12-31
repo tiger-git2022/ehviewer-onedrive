@@ -48,7 +48,7 @@ suspend fun wnacgDetail(gid: Long, info: GalleryInfo?): GalleryDetail {
         uploader = album.uploader,
         rating = 0f,
         pages = album.pages.takeIf { it > 0 } ?: info?.pages ?: album.thumbnails.size,
-        favoriteSlot = info?.favoriteSlot ?: GalleryInfo.NOT_FAVORITED,
+        favoriteSlot = GalleryInfo.NOT_FAVORITED,
     )
     val tagGroups = wnacgTagGroups(title.orEmpty(), album.tags, album.category)
     val namespacedSimpleTags = tagGroups.flatMap { group -> group.tags.map { "${group.namespace.value}:${it.text}" } }.distinct()

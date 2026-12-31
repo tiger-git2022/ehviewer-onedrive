@@ -11,9 +11,11 @@ import com.ehviewer.core.model.PowerStatus
 import com.ehviewer.core.model.TagNamespace
 import com.ehviewer.core.model.VoteStatus
 import com.ehviewer.core.util.logcat
+import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.EhEngine
 import com.hippo.ehviewer.client.EhUrl
 import com.hippo.ehviewer.client.data.fillInfo
+import com.hippo.ehviewer.sync.FavoritesIndexSync
 import com.hippo.ehviewer.util.FileUtils
 import moe.tarsin.coroutines.runSuspendCatching
 
@@ -51,6 +53,19 @@ private suspend fun PandaChaikaApi.Gallery.toDetail(gid: Long, token: String, in
     val base = toGalleryInfo()?.takeIf { it.gid == gid } ?: BaseGalleryInfo(gid = gid, token = token, title = title, titleJpn = titleJpn, pages = filecount)
     base.token = token.ifBlank { base.token }
     base.thumbKey = info?.thumbKey ?: base.thumbKey
+    // Fork: preserve cloud favorite state from the listing or cached cloud index before fillInfo checks local favorites
+    val cloudSlot = info?.favoriteSlot?.takeIf { it >= 0 }
+        ?: if (Settings.hasSignedIn.value) {
+            runSuspendCatching { FavoritesIndexSync.cloudFavorites().galleries.firstOrNull { it.gid == gid }?.slot }
+                .getOrNull()
+                ?.takeIf { it in Settings.favCat.indices }
+        } else {
+            null
+        }
+    if (cloudSlot != null) {
+        base.favoriteSlot = cloudSlot
+        base.favoriteName = info?.favoriteName?.takeIf { it.isNotBlank() } ?: Settings.favCat.getOrNull(cloudSlot)
+    }
     if (base.thumbKey == null) {
         // E-Hentai's API still has the cover of a removed gallery
         runSuspendCatching { EhEngine.fillGalleryListByApi(listOf(base), EhUrl.referer) }.onFailure { logcat("RestoredDetail", it) }

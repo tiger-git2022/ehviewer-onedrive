@@ -184,10 +184,10 @@ fun AnimatedVisibilityScope.AnthologyChaptersScreen(
     val candidateChapterGids = remember(gid, contents) {
         contents?.entries?.mapNotNull { AnthologyChapters.encodeGid(gid, it.first, it.last) }.orEmpty()
     }
-    val localFavoritedSet by produceState(emptySet<Long>(), candidateChapterGids, favRevision, toDownload) {
-        value = withIOContext {
-            candidateChapterGids.filterTo(HashSet()) { EhDB.containLocalFavorites(it) }
-        }
+    val allLocalFavs by EhDB.localFavGids.collectAsState()
+    val localFavoritedSet = remember(candidateChapterGids, allLocalFavs, toDownload) {
+        val local = allLocalFavs.orEmpty()
+        candidateChapterGids.filterTo(HashSet()) { it in local || it in toDownload }
     }
 
     val allItems = remember(parentDetail, contents, localFavoritedSet, toDownload) {

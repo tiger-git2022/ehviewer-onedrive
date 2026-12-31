@@ -15,6 +15,10 @@ interface LocalFavoritesDao {
     @Query("SELECT COUNT(*) FROM LOCAL_FAVORITES")
     fun count(): Flow<Int>
 
+    // Fork: live gid set so gallery lists and detail screens reflect local favorite changes across all sources
+    @Query("SELECT GID FROM LOCAL_FAVORITES")
+    fun gidsFlow(): Flow<List<Long>>
+
     @Query("SELECT LOCAL_FAVORITES.* FROM LOCAL_FAVORITES JOIN GALLERIES USING(GID) ORDER BY TIME")
     suspend fun list(): List<LocalFavoriteInfo>
 

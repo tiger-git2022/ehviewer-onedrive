@@ -63,6 +63,7 @@ import com.hippo.ehviewer.client.parser.VoteCommentResult
 import com.hippo.ehviewer.client.parser.VoteTagParser
 import com.hippo.ehviewer.dailycheck.showEventNotification
 import com.hippo.ehviewer.dailycheck.today
+import com.hippo.ehviewer.todownload.ToDownload
 import com.hippo.ehviewer.util.AppConfig
 import com.hippo.ehviewer.util.ReadableTime
 import com.hippo.ehviewer.util.bodyAsUtf8Text
@@ -512,7 +513,7 @@ object EhEngine {
         if (needApi) fillGalleryListByApi(this@fillInfo, url)
         if (filter) removeAllSuspend { filterUploader(it) || filterTag(it) || filterTagNamespace(it) }
         forEach {
-            if (it.favoriteSlot == GalleryInfo.NOT_FAVORITED && EhDB.containLocalFavorites(it.gid)) {
+            if (it.favoriteSlot == GalleryInfo.NOT_FAVORITED && (EhDB.containLocalFavorites(it.gid) || ToDownload.contains(it.gid))) {
                 it.favoriteSlot = GalleryInfo.LOCAL_FAVORITED
             }
             if (!needApi) it.generateSLang()

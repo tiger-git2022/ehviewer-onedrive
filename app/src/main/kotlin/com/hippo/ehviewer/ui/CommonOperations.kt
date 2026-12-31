@@ -199,7 +199,7 @@ suspend fun modifyFavorites(galleryInfo: GalleryInfo, choose: Boolean = false): 
     val localFavorited = EhDB.containLocalFavorites(galleryInfo.gid)
     // Fork: an album of 紳士漫畫 or a split anthology chapter is in the local favorites / 「待下载」 only
     if (Settings.hasSignedIn.value && !galleryInfo.isWnacg && !com.hippo.ehviewer.anthology.isAnthologyChapter(galleryInfo.gid)) {
-        val isFavorited = galleryInfo.favoriteSlot != NOT_FAVORITED
+        val isFavorited = galleryInfo.favoriteSlot != NOT_FAVORITED || localFavorited || ToDownload.contains(galleryInfo.gid)
         val defaultFavSlot = Settings.defaultFavSlot.value
         if (defaultFavSlot == -2 || choose) {
             val localFav = getFavoriteIcon(localFavorited) to appCtx.getString(R.string.local_favorites)
@@ -242,8 +242,17 @@ suspend fun modifyFavorites(galleryInfo: GalleryInfo, choose: Boolean = false): 
         return when (picked) {
             // Removed: out of the local favorites (and so of 「待下载」)
             -1 -> doModifyFavorites(galleryInfo, LOCAL_FAVORITED, localFavorited = true)
-            // Already a local favorite: kept
-            0 -> if (localFavorited) true else doModifyFavorites(galleryInfo, LOCAL_FAVORITED, localFavorited = false)
+            // Local favorites only: if it was in 「待下载」, take it out while keeping it in local favorites
+            0 -> if (localFavorited) {
+                if (ToDownload.contains(galleryInfo.gid)) {
+                    ToDownload.remove(listOf(galleryInfo.gid))
+                    if (galleryInfo.favoriteSlot == NOT_FAVORITED) galleryInfo.favoriteSlot = LOCAL_FAVORITED
+                    FavouriteStatusRouter.notify(galleryInfo)
+                }
+                true
+            } else {
+                doModifyFavorites(galleryInfo, LOCAL_FAVORITED, localFavorited = false)
+            }
             else -> addToDownload(galleryInfo)
         }
     } else {
@@ -253,8 +262,8 @@ suspend fun modifyFavorites(galleryInfo: GalleryInfo, choose: Boolean = false): 
 
 /** Fork: puts [galleryInfo] in 「待下载」, and so in the local favorites, see ToDownload. Returns true: it is in. */
 suspend fun addToDownload(galleryInfo: GalleryInfo): Boolean {
-    ToDownload.add(listOf(galleryInfo))
     if (galleryInfo.favoriteSlot == NOT_FAVORITED) galleryInfo.favoriteSlot = LOCAL_FAVORITED
+    ToDownload.add(listOf(galleryInfo))
     FavouriteStatusRouter.notify(galleryInfo)
     return true
 }
@@ -311,6 +320,7 @@ private suspend fun doModifyFavorites(
             } else {
                 EhDB.removeLocalFavorites(galleryInfo)
                 favoriteSlot = NOT_FAVORITED
+                favoriteName = null
             }
             false
         }
@@ -324,8 +334,10 @@ private suspend fun doModifyFavorites(
             // Keep cloud favorite slot
             if (favoriteSlot == NOT_FAVORITED) {
                 favoriteSlot = LOCAL_FAVORITED
+                favoriteName = null
             } else if (favoriteSlot == LOCAL_FAVORITED) {
                 favoriteSlot = NOT_FAVORITED
+                favoriteName = null
             }
             !localFavorited
         }
@@ -360,6 +372,13 @@ private fun navToReader(args: ReaderScreenArgs) = nav.navigate(ReaderScreenDesti
 context(_: DialogState, _: MainActivity, _: DestinationsNavigator)
 suspend fun doGalleryInfoAction(info: BaseGalleryInfo) {
     val downloaded = DownloadManager.getDownloadState(info.gid) != DownloadInfo.STATE_INVALID
+    val localFavorited = EhDB.containLocalFavorites(info.gid) || ToDownload.contains(info.gid)
+    if (info.favoriteSlot == NOT_FAVORITED && localFavorited) {
+        info.favoriteSlot = LOCAL_FAVORITED
+    } else if (info.favoriteSlot == LOCAL_FAVORITED && !localFavorited) {
+        info.favoriteSlot = NOT_FAVORITED
+        info.favoriteName = null
+    }
     val favorited = info.favoriteSlot != NOT_FAVORITED
     suspend fun addToFavorites(choose: Boolean) {
         runSuspendCatching {

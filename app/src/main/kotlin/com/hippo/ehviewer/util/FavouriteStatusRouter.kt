@@ -17,9 +17,11 @@ package com.hippo.ehviewer.util
 
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisallowComposableCalls
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.paging.compose.LazyPagingItems
 import com.ehviewer.core.model.GalleryInfo
@@ -31,8 +33,10 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableSharedFlow
-import kotlinx.coroutines.flow.transform
 import kotlinx.coroutines.launch
+
+/** Fork: live favorite slot and folder name of a gallery item. */
+data class FavoriteStatus(val slot: Int, val name: String?)
 
 object FavouriteStatusRouter {
     fun notify(galleryInfo: GalleryInfo) {
@@ -41,7 +45,8 @@ object FavouriteStatusRouter {
 
     private val listenerScope = CoroutineScope(Dispatchers.IO)
 
-    val globalFlow = MutableSharedFlow<GalleryInfo>(extraBufferCapacity = 1).apply {
+    // Fork: larger buffer so batch favorite updates never drop notifications
+    val globalFlow = MutableSharedFlow<GalleryInfo>(extraBufferCapacity = 64).apply {
         listenerScope.launch {
             collect { info ->
                 EhDB.updateFavoriteSlot(info.gid, info.favoriteSlot)
@@ -54,9 +59,36 @@ object FavouriteStatusRouter {
 
     @Stable
     @Composable
-    inline fun <R> collectAsState(initial: GalleryInfo, crossinline transform: @DisallowComposableCalls (Int) -> R) = remember {
-        globalFlow.transform { info -> if (initial.gid == info.gid) emit(transform(info.favoriteSlot)) }
-    }.collectAsState(transform(initial.favoriteSlot))
+    inline fun <R> collectAsState(initial: GalleryInfo, crossinline transform: @DisallowComposableCalls (Int) -> R): State<R> {
+        val state = remember(initial.gid, initial.favoriteSlot) {
+            mutableStateOf(transform(initial.favoriteSlot))
+        }
+        LaunchedEffect(initial.gid, state) {
+            globalFlow.collect { info ->
+                if (info.gid == initial.gid) {
+                    state.value = transform(info.favoriteSlot)
+                }
+            }
+        }
+        return state
+    }
+
+    /** Fork: observes both [GalleryInfo.favoriteSlot] and [GalleryInfo.favoriteName], resetting whenever [initial] updates. */
+    @Stable
+    @Composable
+    fun collectFavoriteStatus(initial: GalleryInfo): State<FavoriteStatus> {
+        val state = remember(initial.gid, initial.favoriteSlot, initial.favoriteName) {
+            mutableStateOf(FavoriteStatus(initial.favoriteSlot, initial.favoriteName))
+        }
+        LaunchedEffect(initial.gid, state) {
+            globalFlow.collect { info ->
+                if (info.gid == initial.gid) {
+                    state.value = FavoriteStatus(info.favoriteSlot, info.favoriteName)
+                }
+            }
+        }
+        return state
+    }
 
     @Composable
     fun Observe(list: LazyPagingItems<out GalleryInfo>) {
@@ -64,7 +96,10 @@ object FavouriteStatusRouter {
         launchInVM {
             collect { info ->
                 realList.forEach { item ->
-                    if (item.gid == info.gid) item.favoriteSlot = info.favoriteSlot
+                    if (item.gid == info.gid) {
+                        item.favoriteSlot = info.favoriteSlot
+                        item.favoriteName = info.favoriteName
+                    }
                 }
             }
         }

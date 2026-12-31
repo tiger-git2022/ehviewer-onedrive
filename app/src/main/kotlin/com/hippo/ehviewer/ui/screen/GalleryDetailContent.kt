@@ -90,7 +90,6 @@ import com.ehviewer.core.model.GalleryComment
 import com.ehviewer.core.model.GalleryDetail
 import com.ehviewer.core.model.GalleryInfo
 import com.ehviewer.core.model.GalleryInfo.Companion.LOCAL_FAVORITED
-import com.ehviewer.core.model.GalleryInfo.Companion.NOT_FAVORITED
 import com.ehviewer.core.model.GalleryPreview
 import com.ehviewer.core.model.GalleryTagGroup
 import com.ehviewer.core.model.TagNamespace
@@ -169,6 +168,7 @@ import com.hippo.ehviewer.ui.main.handleAnthologyLink
 import com.hippo.ehviewer.ui.main.isCommentFlightSourceTransitioning
 import com.hippo.ehviewer.ui.main.queryFlight
 import com.hippo.ehviewer.ui.main.rememberAnthologyMarks
+import com.hippo.ehviewer.ui.main.rememberFavoriteDisplay
 import com.hippo.ehviewer.ui.main.selectableSections
 import com.hippo.ehviewer.ui.modifyFavorites
 import com.hippo.ehviewer.ui.navToReader
@@ -809,12 +809,8 @@ fun BelowHeader(galleryDetail: GalleryDetail, voteTag: VoteTag) {
         modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
         horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
     ) {
-        val favSlot by FavouriteStatusRouter.collectAsState(galleryDetail) { it }
-        val favButtonText = if (favSlot != NOT_FAVORITED) {
-            galleryDetail.favoriteName ?: stringResource(id = R.string.local_favorites)
-        } else {
-            stringResource(id = R.string.not_favorited)
-        }
+        val favDisplay = rememberFavoriteDisplay(galleryDetail)
+        val favButtonText = favDisplay.detailLabel ?: stringResource(id = R.string.not_favorited)
         val favoritesLock = remember { MutatorMutex() }
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             val removeSucceed = stringResource(R.string.remove_from_favorite_success)
@@ -843,13 +839,13 @@ fun BelowHeader(galleryDetail: GalleryDetail, voteTag: VoteTag) {
             }
             // Fork: a tap moves between the local and the default cloud collection (see cycleFavorite), a long press asks
             FavoriteToggleButton(
-                checked = favSlot != NOT_FAVORITED,
+                checked = favDisplay.isFavorited,
                 onClick = { toggleFavorite(choose = false) },
                 onLongClick = { toggleFavorite(choose = true) },
                 onLongClickLabel = stringResource(R.string.add_favorites_dialog_title),
             ) {
                 Icon(
-                    imageVector = getFavoriteIcon(favSlot != NOT_FAVORITED),
+                    imageVector = getFavoriteIcon(favDisplay.isFavorited),
                     contentDescription = null,
                 )
             }

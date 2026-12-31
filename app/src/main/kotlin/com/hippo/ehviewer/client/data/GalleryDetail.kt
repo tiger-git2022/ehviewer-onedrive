@@ -23,6 +23,7 @@ import com.ehviewer.core.model.PowerStatus
 import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.Settings
 import com.hippo.ehviewer.client.EhFilter
+import com.hippo.ehviewer.todownload.ToDownload
 
 private val LANGUAGES = arrayOf(
     "English",
@@ -47,7 +48,7 @@ suspend fun GalleryDetail.fillInfo() {
     simpleTags = tagGroups.fastFlatMap(GalleryTagGroup::tags).map { (text, power, _) ->
         if (power == PowerStatus.Weak) "_$text" else text
     }
-    if (favoriteSlot == GalleryInfo.NOT_FAVORITED && EhDB.containLocalFavorites(gid)) {
+    if (favoriteSlot == GalleryInfo.NOT_FAVORITED && (EhDB.containLocalFavorites(gid) || ToDownload.contains(gid))) {
         favoriteSlot = GalleryInfo.LOCAL_FAVORITED
     }
 }

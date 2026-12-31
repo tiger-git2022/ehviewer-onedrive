@@ -40,7 +40,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil3.compose.AsyncImage
 import com.ehviewer.core.model.GalleryInfo
-import com.ehviewer.core.model.GalleryInfo.Companion.NOT_FAVORITED
 import com.ehviewer.core.ui.component.CrystalCard
 import com.ehviewer.core.ui.component.ElevatedCard
 import com.ehviewer.core.ui.component.RatingWidgetReuse
@@ -49,7 +48,6 @@ import com.hippo.ehviewer.EhDB
 import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.download.DownloadManager
 import com.hippo.ehviewer.restore.RestoredBadge
-import com.hippo.ehviewer.util.FavouriteStatusRouter
 import com.hippo.ehviewer.wnacg.isWnacg
 
 @Composable
@@ -120,17 +118,18 @@ fun GalleryInfoListItem(
                                     )
                                 }
                             } else {
-                                val showFav by FavouriteStatusRouter.collectAsState(info) { it != NOT_FAVORITED }
-                                if (showFav) {
+                                // Fork: live cloud, local, and 「待下载」 state across all gallery sources
+                                val favDisplay = rememberFavoriteDisplay(info)
+                                if (favDisplay.isFavorited) {
                                     Icon(
                                         Icons.Default.Favorite,
                                         contentDescription = null,
                                         modifier = Modifier.size(14.dp),
                                     )
-                                    info.favoriteName?.let {
+                                    favDisplay.listLabel?.let {
                                         Text(
                                             text = it,
-                                            modifier = Modifier.weight(1f, fill = false).widthIn(max = 72.dp),
+                                            modifier = Modifier.weight(1f, fill = false).widthIn(max = 96.dp),
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis,
                                         )
@@ -281,8 +280,8 @@ fun GalleryInfoGridItem(
                 }
             }
             if (showFavoriteStatus) {
-                val isFavorited by FavouriteStatusRouter.collectAsState(info) { it != NOT_FAVORITED }
-                if (isFavorited) {
+                val favDisplay = rememberFavoriteDisplay(info)
+                if (favDisplay.isFavorited) {
                     Icon(
                         imageVector = Icons.Default.Favorite,
                         contentDescription = null,
