@@ -32,6 +32,7 @@ import com.ehviewer.core.database.model.DownloadInfo
 import com.ehviewer.core.i18n.R
 import com.hippo.ehviewer.pctranslate.PcAuthException
 import com.hippo.ehviewer.pctranslate.PcClient
+import com.hippo.ehviewer.pctranslate.PcFolder
 import com.hippo.ehviewer.pctranslate.PcFolders
 import com.hippo.ehviewer.pctranslate.PcFound
 import com.hippo.ehviewer.pctranslate.PcHttpException
@@ -141,14 +142,52 @@ suspend fun connectPc(force: Boolean = false): PcServer? {
     }
 }
 
-/** The batch folder on the PC to put them in: a new one of [today] first (or today's, when there), then the others. */
+// Matches date batch folders such as "2026-12-31", "2026-12-31-2", "2026.12.31", "2026_12_31", or "20261231"
+private val DATE_SEP_REGEX = Regex("""^\s*((?:19|20)\d{2})[-._](\d{1,2})[-._](\d{1,2})(?:$|[^\d])""")
+private val DATE_COMPACT_REGEX = Regex("""^\s*((?:19|20)\d{2})(\d{2})(\d{2})(?:$|[^\d])""")
+
+/** Parses a date-prefixed folder name into a sortable YYYYMMDD key, or null for non-date folders. */
+internal fun parseDateFolderKey(name: String): Int? {
+    val match = DATE_SEP_REGEX.find(name) ?: DATE_COMPACT_REGEX.find(name) ?: return null
+    val year = match.groupValues[1].toIntOrNull() ?: return null
+    val month = match.groupValues[2].toIntOrNull() ?: return null
+    val day = match.groupValues[3].toIntOrNull() ?: return null
+    if (month !in 1..12 || day !in 1..31) return null
+    return year * 10_000 + month * 100 + day
+}
+
+/**
+ * Fork: orders PC batch folders with date folders (e.g. `20xx-xx-xx`) first (today first, then newest date first),
+ * followed by all other folders in their original order.
+ */
+internal fun sortPcFolders(folders: List<PcFolder>, today: String): List<PcFolder> {
+    val dated = mutableListOf<Pair<PcFolder, Int>>()
+    val others = mutableListOf<PcFolder>()
+    for (folder in folders) {
+        val key = parseDateFolderKey(folder.name)
+        if (key != null) {
+            dated += folder to key
+        } else {
+            others += folder
+        }
+    }
+    val sortedDated = dated.sortedWith(
+        compareByDescending<Pair<PcFolder, Int>> { it.first.name == today }
+            .thenByDescending { it.second }
+            .thenByDescending { it.first.name },
+    ).map { it.first }
+    return sortedDated + others
+}
+
+/** The batch folder on the PC to put them in: a new one of [today] first (or today's, when there), then date folders, then the others. */
 context(_: Context, _: DialogState)
 private suspend fun awaitPickFolder(server: PcServer, folders: PcFolders, today: String, count: Int, size: Long): String {
-    val names = folders.folders.map { it.name }
+    val ordered = sortPcFolders(folders.folders, today)
+    val names = ordered.map { it.name }
     val other = string(R.string.pc_translate_other_folder)
     val rows = buildList {
         if (today !in names) add(today to string(R.string.pc_translate_new_folder, today) to string(R.string.pc_translate_new_folder_default))
-        folders.folders.forEach { f ->
+        ordered.forEach { f ->
             val sub = if (f.untranslated > 0) {
                 string(R.string.pc_translate_folder_untranslated, f.count, f.untranslated)
             } else {
