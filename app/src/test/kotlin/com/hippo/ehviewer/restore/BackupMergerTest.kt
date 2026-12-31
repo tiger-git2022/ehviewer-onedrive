@@ -5,6 +5,8 @@ import com.hippo.ehviewer.client.parser.ParserUtils
 import com.hippo.ehviewer.restore.BackupMerger.Load
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
 class BackupMergerTest {
@@ -32,10 +34,38 @@ class BackupMergerTest {
         assertEquals(listOf(1, 2), fetched)
     }
 
-    private fun info(gid: Long, minutes: Long) = BaseGalleryInfo(
+    @Test
+    fun afterTheLastPageOfEHentaiTheOtherSiteGoesOnAlone() = runBlocking {
+        // Two a page on the other site, four pages, one the same as the gallery of E-Hentai
+        val posted = (0 until 8).map { 990L - it * 10 }
+        val merger = BackupMerger<Unit>(
+            accept = { true },
+            sources = listOf { page ->
+                val items = posted.subList((page - 1) * 2, page * 2).mapIndexed { i, minutes ->
+                    val gid = -((page - 1) * 2 + i + 1).toLong()
+                    BackupItem(Unit, info(gid, minutes, if (gid == -4L) "g10" else "g$gid"), minutes(minutes))
+                }
+                BackupPage(items, items.map { it.posted }, hasNext = page < 4)
+            },
+            onFound = {},
+            maxPages = 1,
+        )
+        // E-Hentai has one gallery: its only page, the newest two of the other site
+        assertEquals(listOf(-1L, -2, 10), merger.merge(Load.Refresh, null, listOf(info(10, 900)), null, null).map { it.gid })
+        assertTrue(merger.hasRest())
+        // Then a page more each time, but the one E-Hentai listed
+        assertEquals(listOf(-3L), merger.mergeRest().map { it.gid })
+        assertEquals(listOf(-5L, -6), merger.mergeRest().map { it.gid })
+        assertTrue(merger.hasRest())
+        assertEquals(listOf(-7L, -8), merger.mergeRest().map { it.gid })
+        assertFalse(merger.hasRest())
+        assertEquals(emptyList(), merger.mergeRest())
+    }
+
+    private fun info(gid: Long, minutes: Long, title: String = "g$gid") = BaseGalleryInfo(
         gid = gid,
         token = "t$gid",
-        title = "g$gid",
+        title = title,
         posted = ParserUtils.formatDate(minutes(minutes)),
     )
 

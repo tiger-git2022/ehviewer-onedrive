@@ -125,6 +125,37 @@ open class BackupMerger<T>(
 
     private fun addEhKeys(keys: List<String>, pages: Int) = keys.forEach { ehTitles.getOrPut(it) { mutableSetOf() } += pages }
 
+    // The other site failed after the last page of E-Hentai: no more from it, see [mergeRest]
+    @Volatile
+    private var restFailed = false
+
+    /**
+     * Whether the other site may have more for the search after the last page of E-Hentai, which fetched [maxPages] at
+     * most: see [mergeRest].
+     */
+    fun hasRest(): Boolean = !restFailed && sources.any { it.hasMore }
+
+    /**
+     * After the last page of E-Hentai, a page of the other site alone: [maxPages] more of each search, its galleries not
+     * shown yet but those E-Hentai listed, newest first. Empty when the other site failed, which [hasRest] then tells.
+     */
+    suspend fun mergeRest(): List<BaseGalleryInfo> = mutex.withLock {
+        runSuspendCatching { loadUntil(Long.MIN_VALUE) }.onFailure {
+            logcat(TAG, it)
+            restFailed = true
+            reportSearchStatus(SiteStatus.Failed(blocked = false))
+            onError(it)
+            return emptyList()
+        }
+        val hidden = hiddenKeys()
+        val picked = loaded.filter { it.info.gid !in shown && it.info.gid !in ehGids && !it.sameTitleAsEh(hidden) }
+            .sortedByDescending { it.posted }
+        if (picked.isEmpty()) return emptyList()
+        picked.forEach { shown += it.info.gid }
+        onFound(picked.map { it.source })
+        picked.map { it.info }
+    }
+
     /** The titles of the galleries of the other site fetched so far, shown or not. */
     fun fetchedTitles(): List<String> = fetched
 
@@ -187,6 +218,10 @@ open class BackupMerger<T>(
 
     companion object {
         private const val TAG = "BackupMerger"
+
+        /** The galleries of [lists] (of several sites), newest first: see [mergeRest]. */
+        fun newestFirst(lists: List<List<BaseGalleryInfo>>): List<BaseGalleryInfo> =
+            lists.flatten().sortedByDescending { it.postedMillis() ?: Long.MIN_VALUE }
     }
 }
 

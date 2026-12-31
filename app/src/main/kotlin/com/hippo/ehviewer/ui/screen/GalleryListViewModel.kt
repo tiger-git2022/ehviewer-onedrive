@@ -138,6 +138,16 @@ class GalleryListViewModel(lub: ListUrlBuilder, fromGallery: Boolean, savedState
                         )
                     }
                     val mergers = backups
+                    // Fork: after the last page of E-Hentai, the pages of the other sites alone, see BackupMerger.mergeRest
+                    if (params is LoadParams.Append && params.key.startsWith(REST_KEY)) {
+                        return@withIOContext runSuspendCatching {
+                            val rest = mergers.map { (site, merger) -> searchingOn(site) { merger.mergeRest() } }
+                            BackupMerger.newestFirst(rest)
+                        }.foldToLoadResult { rest ->
+                            val page = params.key.removePrefix(REST_KEY).toInt()
+                            LoadResult.Page(rest, null, restKey(mergers, page + 1))
+                        }
+                    }
                     // Fork: a new search shows how far it has got, see SearchProgress
                     val progress = if (params is LoadParams.Refresh) {
                         SearchProgress(listOf(SearchSite.EHentai) + mergers.map { it.first }).also { searchProgress.value = it }
@@ -247,6 +257,8 @@ class GalleryListViewModel(lub: ListUrlBuilder, fromGallery: Boolean, savedState
                                     if (site == SearchSite.Wnacg && wnacgBlocked.value) progress?.update(site, SiteStatus.Failed(blocked = true))
                                 }
                                 result = result.copy(galleryInfoList = merged.toMutableList())
+                                // The other sites have more than the last page of E-Hentai fetched of them
+                                if (result.next == null) restKey(mergers, 1)?.let { result = result.copy(next = it) }
                             }
                             noHits?.let { if (result.galleryInfoList.isEmpty()) throw it }
                             result
@@ -259,3 +271,10 @@ class GalleryListViewModel(lub: ListUrlBuilder, fromGallery: Boolean, savedState
         }
     }.flow.cachedIn(viewModelScope)
 }
+
+// Fork: the key of the [page]th page (from 1) of the other sites alone after the last page of E-Hentai, not one of its
+// keys (gids); null when none of [mergers] has more, see BackupMerger.mergeRest
+private const val REST_KEY = "rest:"
+
+private fun restKey(mergers: List<Pair<SearchSite, BackupMerger<*>>>, page: Int) =
+    "$REST_KEY$page".takeIf { mergers.any { it.second.hasRest() } }
