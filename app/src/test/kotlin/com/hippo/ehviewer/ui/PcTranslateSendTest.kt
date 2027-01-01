@@ -1,6 +1,7 @@
 package com.hippo.ehviewer.ui
 
 import com.hippo.ehviewer.pctranslate.PcFolder
+import com.hippo.ehviewer.pctranslate.PcLocateMatch
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -67,5 +68,26 @@ class PcTranslateSendTest {
             listOf("2027-01-01", "2027-01-01-2", "2026-12-31", "其他"),
             ordered,
         )
+    }
+
+    @Test
+    fun preferredLocateFolderSelectsSingleMatchedFolder() {
+        val located = mapOf(
+            100L to PcLocateMatch(gid = 100L, folder = "2026-12-12", match = "gid"),
+            200L to PcLocateMatch(gid = 200L, folder = "2026-12-12", match = "same_work"),
+        )
+        assertEquals("2026-12-12", resolvePreferredLocateFolder(listOf(100L), located))
+        assertEquals("2026-12-12", resolvePreferredLocateFolder(listOf(100L, 200L), located))
+        assertEquals("2026-12-12", resolvePreferredLocateFolder(listOf(100L, 300L), located))
+    }
+
+    @Test
+    fun preferredLocateFolderReturnsNullWhenNoneOrMultipleFolders() {
+        val located = mapOf(
+            100L to PcLocateMatch(gid = 100L, folder = "2026-12-12"),
+            200L to PcLocateMatch(gid = 200L, folder = "2026-12-23"),
+        )
+        assertNull(resolvePreferredLocateFolder(listOf(300L), located))
+        assertNull(resolvePreferredLocateFolder(listOf(100L, 200L), located))
     }
 }

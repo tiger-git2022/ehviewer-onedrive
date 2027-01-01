@@ -30,12 +30,15 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.dp
 import com.ehviewer.core.database.model.DownloadInfo
 import com.ehviewer.core.i18n.R
+import com.hippo.ehviewer.client.EhUtils
 import com.hippo.ehviewer.pctranslate.PcAuthException
 import com.hippo.ehviewer.pctranslate.PcClient
 import com.hippo.ehviewer.pctranslate.PcFolder
 import com.hippo.ehviewer.pctranslate.PcFolders
 import com.hippo.ehviewer.pctranslate.PcFound
 import com.hippo.ehviewer.pctranslate.PcHttpException
+import com.hippo.ehviewer.pctranslate.PcLocateMatch
+import com.hippo.ehviewer.pctranslate.PcLocateQuery
 import com.hippo.ehviewer.pctranslate.PcServer
 import com.hippo.ehviewer.pctranslate.PcState
 import com.hippo.ehviewer.pctranslate.PcTranslate
@@ -80,11 +83,25 @@ suspend fun sendToPc(infos: Collection<DownloadInfo>) {
     }
     val size = PcTranslate.sizeOf(sendable)
     val today = folders.suggest.ifEmpty { LocalDate.now().toString() }
-    val folder = awaitPickFolder(server, folders, today, sendable.size, size)
-    PcTranslate.send(sendable, folder, today)
+    val locateQueries = sendable.map {
+        PcLocateQuery(gid = it.gid, title = EhUtils.getSuitableTitle(it), dir = it.dirname ?: "${it.gid}")
+    }
+    val located = runCatching { PcClient.locate(server, locateQueries) }
+        .getOrDefault(emptyList())
+        .associateBy { it.gid }
+    val preferredFolder = resolvePreferredLocateFolder(sendable.map { it.gid }, located)
+    val folder = awaitPickFolder(server, folders, today, sendable.size, size, preferredFolder, located)
+    val folderOverrides = located.mapValues { it.value.folder }
+    PcTranslate.send(sendable, folder, today, folderOverrides)
     val skipped = infos.size - sendable.size
+    val distinctTargets = sendable.map { folderOverrides[it.gid] ?: folder }.distinct()
+    val queuedMsg = if (distinctTargets.size == 1) {
+        string(R.string.pc_translate_queued, sendable.size, distinctTargets.single())
+    } else {
+        string(R.string.pc_translate_queued_multi, sendable.size, located.size, folder)
+    }
     snackbar(
-        string(R.string.pc_translate_queued, sendable.size, folder) +
+        queuedMsg +
             if (skipped > 0) string(R.string.pc_translate_skipped, skipped) else "",
     )
 }
@@ -179,13 +196,33 @@ internal fun sortPcFolders(folders: List<PcFolder>, today: String): List<PcFolde
     return sortedDated + others
 }
 
+/** Picks the folder to pre-select when sending [gids]: if all located matches share one folder, prefer it. */
+internal fun resolvePreferredLocateFolder(
+    gids: Collection<Long>,
+    located: Map<Long, PcLocateMatch>,
+): String? {
+    val folders = gids.mapNotNull { located[it]?.folder?.takeIf(String::isNotEmpty) }.distinct()
+    return folders.singleOrNull()
+}
+
 /** The batch folder on the PC to put them in: a new one of [today] first (or today's, when there), then date folders, then the others. */
 context(_: Context, _: DialogState)
-private suspend fun awaitPickFolder(server: PcServer, folders: PcFolders, today: String, count: Int, size: Long): String {
+private suspend fun awaitPickFolder(
+    server: PcServer,
+    folders: PcFolders,
+    today: String,
+    count: Int,
+    size: Long,
+    preferredFolder: String? = null,
+    located: Map<Long, PcLocateMatch> = emptyMap(),
+): String {
     val ordered = sortPcFolders(folders.folders, today)
     val names = ordered.map { it.name }
     val other = string(R.string.pc_translate_other_folder)
     val rows = buildList {
+        if (preferredFolder != null && preferredFolder !in names && preferredFolder != today) {
+            add(preferredFolder to preferredFolder to string(R.string.pc_translate_located_folder_tag))
+        }
         if (today !in names) add(today to string(R.string.pc_translate_new_folder, today) to string(R.string.pc_translate_new_folder_default))
         ordered.forEach { f ->
             val sub = if (f.untranslated > 0) {
@@ -198,8 +235,11 @@ private suspend fun awaitPickFolder(server: PcServer, folders: PcFolders, today:
         add("" to other to "")
     }
     val last = PcTranslate.lastFolder(today)
-    val initial = rows.indexOfFirst { it.first.first == last }.takeIf { it >= 0 } ?: 0
+    val initial = preferredFolder?.let { p -> rows.indexOfFirst { it.first.first == p }.takeIf { it >= 0 } }
+        ?: rows.indexOfFirst { it.first.first == last }.takeIf { it >= 0 }
+        ?: 0
     val summary = string(R.string.pc_translate_send_summary, server.name, count, FileUtils.humanReadableByteCount(size))
+    val locateHint = buildLocateHint(count, located)
     val picked = dialog<Int> { cont ->
         var selected by remember { mutableIntStateOf(initial) }
         EhAlertDialog(
@@ -218,6 +258,14 @@ private suspend fun awaitPickFolder(server: PcServer, folders: PcFolders, today:
             text = {
                 Column {
                     Text(text = summary, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(bottom = 8.dp))
+                    if (locateHint != null) {
+                        Text(
+                            text = locateHint,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.padding(bottom = 8.dp),
+                        )
+                    }
                     Column(modifier = Modifier.heightIn(max = 360.dp).verticalScroll(rememberScrollState())) {
                         rows.forEachIndexed { index, (title, sub) ->
                             Row(
@@ -239,6 +287,25 @@ private suspend fun awaitPickFolder(server: PcServer, folders: PcFolders, today:
     val name = rows[picked].first.first
     if (name.isNotEmpty()) return name
     return awaitInputText(initial = today, title = other, hint = string(R.string.pc_translate_folder_name)).trim().ifEmpty { today }
+}
+
+context(_: Context)
+private fun buildLocateHint(totalCount: Int, located: Map<Long, PcLocateMatch>): String? {
+    if (located.isEmpty()) return null
+    val matches = located.values.toList()
+    val folders = matches.map { it.folder }.distinct()
+    return if (totalCount == 1) {
+        val m = matches.single()
+        if (m.match == "same_work") {
+            string(R.string.pc_translate_locate_hint_single_same_work, m.folder)
+        } else {
+            string(R.string.pc_translate_locate_hint_single_gid, m.folder)
+        }
+    } else if (folders.size == 1 && matches.size == totalCount) {
+        string(R.string.pc_translate_locate_hint_all_same, matches.size, folders.single())
+    } else {
+        string(R.string.pc_translate_locate_hint_mixed, matches.size, folders.joinToString("、"))
+    }
 }
 
 /** On a download card: where it is with the PC translation, with the percent while it moves; nothing when never sent. */

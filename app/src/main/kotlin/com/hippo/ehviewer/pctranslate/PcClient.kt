@@ -44,6 +44,28 @@ data class PcFolder(val name: String, val count: Int = 0, val untranslated: Int 
 @Serializable
 data class PcFolders(val folders: List<PcFolder> = emptyList(), val suggest: String = "", val root: String = "")
 
+@Serializable
+data class PcLocateQuery(val gid: Long, val title: String = "", val dir: String = "")
+
+@Serializable
+data class PcLocateMatch(
+    val gid: Long,
+    val folder: String,
+    val match: String = "gid",
+    @kotlinx.serialization.SerialName("matched_gid") val matchedGid: Long? = null,
+    @kotlinx.serialization.SerialName("matched_title") val matchedTitle: String? = null,
+)
+
+@Serializable
+data class PcUploadResult(
+    val ok: Boolean = true,
+    val bytes: Long = 0,
+    val folder: String? = null,
+    val dir: String? = null,
+    val relocated: Boolean = false,
+    val match: String? = null,
+)
+
 /** A work as the PC sees it: [state] is one of tablet_bridge.py (waiting, ready, …, or gone when it has none). */
 @Serializable
 data class PcRemoteItem(
@@ -88,6 +110,12 @@ object PcClient {
 
     @Serializable
     private data class Items(val items: List<PcRemoteItem> = emptyList())
+
+    @Serializable
+    private data class LocateRequest(val items: List<PcLocateQuery>)
+
+    @Serializable
+    private data class LocateResponse(val matches: List<PcLocateMatch> = emptyList())
 
     @Serializable
     private data class Error(val error: String = "")
@@ -164,9 +192,19 @@ object PcClient {
         json.decodeFromString<PcFolders>(it.body.string())
     }
 
+    /** Queries the PC for existing batch folders matching any of [queries] (by gid or same work). */
+    suspend fun locate(server: PcServer, queries: List<PcLocateQuery>): List<PcLocateMatch> {
+        if (queries.isEmpty()) return emptyList()
+        val body = json.encodeToString(LocateRequest.serializer(), LocateRequest(queries)).toRequestBody(jsonType)
+        return call(Request.Builder().url(url(server, "/api/locate")).auth(server).post(body).build()) {
+            json.decodeFromString<LocateResponse>(it.body.string()).matches
+        }
+    }
+
     /**
      * Sends one file of a download: [name] is "<gid>.cbz" or "ComicInfo.xml", [size] its exact size (the PC reads that
-     * many bytes). [title] lets the PC show it while it comes in.
+     * many bytes). [title] lets the PC show it while it comes in. Returns the PC's resolved folder (the PC may auto-home
+     * a re-sent or same-work archive into its original batch folder).
      */
     suspend fun upload(
         server: PcServer,
@@ -178,7 +216,7 @@ object PcClient {
         file: Path,
         size: Long,
         onProgress: (Long) -> Unit,
-    ) {
+    ): PcUploadResult {
         val body = object : RequestBody() {
             override fun contentType() = zipType
             override fun contentLength() = size
@@ -200,7 +238,10 @@ object PcClient {
             }
         }
         val path = "/api/items/$gid/files/${enc(name)}?folder=${enc(folder)}&dir=${enc(dir)}&title=${enc(title.take(200))}"
-        call(Request.Builder().url(url(server, path)).auth(server).put(body).build()) { }
+        return call(Request.Builder().url(url(server, path)).auth(server).put(body).build()) { resp ->
+            runCatching { json.decodeFromString<PcUploadResult>(resp.body.string()) }
+                .getOrDefault(PcUploadResult(folder = folder, dir = dir))
+        }
     }
 
     /** All files sent: the PC extracts it now. */
