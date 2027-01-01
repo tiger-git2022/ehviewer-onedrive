@@ -1041,6 +1041,12 @@
     <string name="pc_translate_send_button">发送</string>
     <string name="pc_translate_send_summary">%1$s · %2$d 本，%3$s</string>
     <string name="pc_translate_send_title">发送到电脑</string>
+    <string name="pc_translate_located_folder_tag">电脑上已有原目录</string>
+    <string name="pc_translate_locate_hint_single_gid">电脑上已在「%1$s」找到该本，发送后将自动归位并增量更新</string>
+    <string name="pc_translate_locate_hint_single_same_work">电脑上已在「%1$s」找到同本漫画，发送后将自动放到同一目录</string>
+    <string name="pc_translate_locate_hint_all_same">这 %1$d 本均已在电脑「%2$s」找到，将自动归位并增量更新</string>
+    <string name="pc_translate_locate_hint_mixed">其中 %1$d 本已在电脑找到（%2$s），将自动归回原目录；其余新本放入下方所选目录</string>
+    <string name="pc_translate_queued_multi">已排队发送 %1$d 本（%2$d 本自动归位，其余发到 %3$s）</string>
     <string name="pc_translate_taken_back">已取回 %d 本译本</string>
     <string name="pc_translate_translated_of">译图 %1$d/%2$d</string>
     <string name="pc_translate_unpair">取消配对</string>

@@ -199,8 +199,16 @@ object PcTranslate {
     /** Downloads that can be sent: finished, kept as an archive. */
     fun sendable(info: DownloadInfo) = info.state == DownloadInfo.STATE_FINISH && info.archiveFile != null
 
-    /** Puts [infos] in the list to send to [folder], and starts sending. */
-    suspend fun send(infos: Collection<DownloadInfo>, folder: String, today: String) {
+    /**
+     * Puts [infos] in the list to send to [folder] (or each item's override in [folderOverrides], e.g. when the PC
+     * already has an earlier batch folder for that gid / same work), and starts sending.
+     */
+    suspend fun send(
+        infos: Collection<DownloadInfo>,
+        folder: String,
+        today: String,
+        folderOverrides: Map<Long, String> = emptyMap(),
+    ) {
         val now = System.currentTimeMillis()
         edit { d ->
             d.copy(
@@ -210,10 +218,11 @@ object PcTranslate {
                     // The original kept from a translation taken back before stays known: it is what is sent, and what
                     // 「还原原版」 puts back; so does the count of translations taken back
                     val old = d.items[it.gid]
+                    val targetFolder = folderOverrides[it.gid]?.takeIf { f -> f.isNotEmpty() } ?: folder
                     it.gid to PcItem(
                         gid = it.gid,
                         title = EhUtils.getSuitableTitle(it),
-                        folder = folder,
+                        folder = targetFolder,
                         state = PcState.QUEUED,
                         time = now,
                         backup = old?.backup,
@@ -288,9 +297,16 @@ object PcTranslate {
             }
             onStatus(item.title)
             try {
-                sendOne(server, info, item)
+                val finalFolder = sendOne(server, info, item)
                 reached = true
-                update(item.gid) { it.copy(state = PcState.ON_PC, message = "已发到电脑", sent = true) }
+                update(item.gid) {
+                    it.copy(
+                        folder = finalFolder.ifEmpty { it.folder },
+                        state = PcState.ON_PC,
+                        message = "已发到电脑",
+                        sent = true,
+                    )
+                }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: PcAuthException) {
@@ -349,6 +365,7 @@ object PcTranslate {
                     }
                     else -> update(r.gid) {
                         it.copy(
+                            folder = r.folder?.takeIf { f -> f.isNotEmpty() } ?: it.folder,
                             message = r.message,
                             pages = r.pages ?: it.pages,
                             translated = r.translatedNow ?: r.translated ?: it.translated,
@@ -428,7 +445,7 @@ object PcTranslate {
         return moved
     }
 
-    private suspend fun sendOne(server: PcServer, info: DownloadInfo, item: PcItem) {
+    private suspend fun sendOne(server: PcServer, info: DownloadInfo, item: PcItem): String {
         val dir = checkNotNull(info.downloadDir) { "No download folder" }
         val archive = checkNotNull(sendSource(info)) { "No archive" }
         val dirname = info.dirname ?: "${info.gid}"
@@ -436,14 +453,17 @@ object PcTranslate {
         val sizes = withIOContext { files.map { (path, _) -> sizeOf(path) } }
         val total = sizes.sum()
         var before = 0L
+        var resolvedFolder = item.folder
         _transfer.value = PcTransfer(info.gid, true, 0, total)
         files.forEachIndexed { i, (path, name) ->
-            PcClient.upload(server, info.gid, name, item.folder, dirname, item.title, path, sizes[i]) { done ->
+            val res = PcClient.upload(server, info.gid, name, resolvedFolder, dirname, item.title, path, sizes[i]) { done ->
                 progress(info.gid, true, before + done, total)
             }
+            res.folder?.takeIf { it.isNotEmpty() }?.let { resolvedFolder = it }
             before += sizes[i]
         }
         PcClient.received(server, info.gid, item.title)
+        return resolvedFolder
     }
 
     /** Takes the packed archive back: checked to open, then in place of the download's, the original kept. */

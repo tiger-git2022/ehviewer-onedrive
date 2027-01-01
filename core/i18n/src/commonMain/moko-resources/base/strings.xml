@@ -1059,6 +1059,12 @@
     <string name="pc_translate_send_button">Send</string>
     <string name="pc_translate_send_summary">%1$s · %2$d books, %3$s</string>
     <string name="pc_translate_send_title">Send to the PC</string>
+    <string name="pc_translate_located_folder_tag">Original folder on PC</string>
+    <string name="pc_translate_locate_hint_single_gid">Already on PC in “%1$s” — will update it in place</string>
+    <string name="pc_translate_locate_hint_single_same_work">Same work already on PC in “%1$s” — will group alongside it</string>
+    <string name="pc_translate_locate_hint_all_same">All %1$d books already matched on PC in “%2$s” — will update in place</string>
+    <string name="pc_translate_locate_hint_mixed">%1$d book(s) already on PC (%2$s) will auto-home to their original folders; new books go to the folder picked below</string>
+    <string name="pc_translate_queued_multi">Queued %1$d books (%2$d auto-homed to original folder, others → %3$s)</string>
     <string name="pc_translate_taken_back">%d translated books taken back</string>
     <string name="pc_translate_translated_of">translated %1$d/%2$d</string>
     <string name="pc_translate_unpair">Unpair</string>
